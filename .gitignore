@@ -43,3 +43,11 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Local database
+*.db
+*.db-shm
+*.db-wal
+
+# Tools
+.ruff_cache/
