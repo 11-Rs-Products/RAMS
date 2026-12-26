@@ -79,13 +79,13 @@ def test_sessions_renew_and_end(client):
 
 
 def test_daily_allowance_cannot_be_refunded_by_deleting(client, guest, site):
-    for n in range(5):
+    for n in range(10):
         site.html(f"/{n}", f"Page {n}", "Text.")
         made = client.post("/api/sources", headers=guest, json={"url": f"{site.url}/{n}"}).json()
         wait(client, guest, made["id"])
         client.delete(f"/api/sources/{made['id']}", headers=guest)
-    reply = client.post("/api/sources", headers=guest, json={"url": f"{site.url}/6"})
-    assert reply.status_code == 429 and "today's 5 new sources" in reply.json()["detail"]
+    reply = client.post("/api/sources", headers=guest, json={"url": f"{site.url}/11"})
+    assert reply.status_code == 429 and "today's 10 new sources" in reply.json()["detail"]
 
 
 def test_admin_pages(client, guest, person):

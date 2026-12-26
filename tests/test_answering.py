@@ -3,7 +3,7 @@ import json
 import pytest
 
 from server.answering import agent, models
-from server.answering.index import words
+from server.answering.language import words
 from server.config import settings
 from tests.fake_model import FakeModel
 
@@ -15,12 +15,14 @@ def setting(name, value):
 @pytest.fixture
 def model():
     fake = FakeModel().start()
+    setting("use_language_model", True)
     setting("openai_base_url", fake.url)
     setting("openai_embedding_model", "fake")
     yield fake
     setting("openai_base_url", "")
     setting("openai_embedding_model", "")
     setting("full_context_chars", 60_000)
+    setting("use_language_model", False)
     fake.server.shutdown()
 
 
@@ -96,13 +98,6 @@ def test_made_up_citation_numbers_are_ignored(client, guest, add, site, model):
     assert [c["number"] for c in ask(client, guest, [source["id"]], "When?")["citations"]] == [1]
 
 
-def test_without_a_model_the_closest_passages_are_quoted(client, guest, add, site):
-    site.html("/", "Office", "The office opens at nine on weekdays.")
-    source = add(guest, f"{site.url}/")
-    result = ask(client, guest, [source["id"]], "When does the office open?")
-    assert "No language model is connected" in result["text"] and "opens at nine" in result["text"]
-
-
 def test_introduction_is_written_once_reading_ends(client, guest, add, site, model):
     import time
     site.html("/", "Office", "The office opens at nine on weekdays.")
@@ -131,11 +126,13 @@ def test_every_passage_gets_its_own_gemini_vector(monkeypatch):
         httpx_client=httpx2.Client(transport=httpx2.MockTransport(reply))))
     monkeypatch.setattr(models, "_gemini", lambda: fake)
     setting("gemini_api_key", "x")
+    setting("use_language_model", True)
     try:
         vectors = models.embed_documents([("Doc", f"passage {n}") for n in range(120)])
         models.embed_queries(["where is it"])
     finally:
         setting("gemini_api_key", "")
+        setting("use_language_model", False)
     assert len(vectors) == 120 and [len(batch) for batch in sent] == [50, 50, 20, 1]
     assert sent[0][3]["content"]["parts"] == [{"text": "title: Doc | text: passage 3"}]
     assert sent[3][0]["content"]["parts"] == [{"text": "task: search result | query: where is it"}]
@@ -161,11 +158,13 @@ def test_gemini_answers_stream_and_plans_are_structured(monkeypatch):
         httpx_client=httpx2.Client(transport=httpx2.MockTransport(reply))))
     monkeypatch.setattr(models, "_gemini", lambda: fake)
     setting("gemini_api_key", "x")
+    setting("use_language_model", True)
     try:
         assert "".join(models.stream("Be kind", [{"role": "user", "content": "Hi"}])) == "HelloHello"
         assert models.ask_json("s", "p", {"type": "object"}) == {"queries": ["a"], "overview": False}
     finally:
         setting("gemini_api_key", "")
+        setting("use_language_model", False)
     path, body = sent[0]
     assert "gemini-helium" in path and body["systemInstruction"]["parts"][0]["text"] == "Be kind"
     assert [value.upper() for value in body["generationConfig"]["thinkingConfig"].values()] == ["LOW"]

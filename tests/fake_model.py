@@ -14,7 +14,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 
-from server.answering.index import words
+from server.answering.language import words
 
 
 def _vector(text: str) -> list[float]:

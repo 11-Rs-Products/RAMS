@@ -16,5 +16,5 @@ select = ["E", "F", "B", "UP", "SIM", "RUF"]
 ignore = ["RUF001", "RUF002", "RUF003", "RUF012", "B008", "B905", "SIM102"]
 
 [tool.ruff.lint.per-file-ignores]
-"server/answering/agent.py" = ["E501"]  # the prompts read better as whole sentences
+"server/answering/*" = ["E501"]  # patterns, word lists and prompts read better unbroken
 "tests/*" = ["E501"]

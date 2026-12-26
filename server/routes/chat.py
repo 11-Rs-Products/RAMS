@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, insert, select, update
 
 from server.answering import models
-from server.answering.agent import answer
+from server.answering.agent import answer, can_answer
 from server.auth import CurrentUser, spend
 from server.db import conversations, many, messages, new_id, now, one, sources, transaction
 from server.routes.sources import visible
@@ -67,8 +67,8 @@ def rate(message_id: str, body: Rating, user: CurrentUser):
                                           messages.c.role == "assistant").values(rating=body.rating or None))
 
 
-@router.post("/ask")
-def ask(body: Question, user: CurrentUser):
+def _asked(body: Question, user: dict) -> tuple[str, list[dict], list[dict]]:
+    """The question, the sources to answer from, and what was said before."""
     question = body.question.strip()
     if not question:
         raise HTTPException(422, "Type a question first")
@@ -81,6 +81,19 @@ def ask(body: Question, user: CurrentUser):
             _conversation(db, user, body.conversation_id)
             history = many(db, select(messages.c.role, messages.c.content).where(
                 messages.c.conversation_id == body.conversation_id).order_by(messages.c.created_at))
+    return question, chosen, history
+
+
+@router.post("/ask/ready")
+def ready(body: Question, user: CurrentUser):
+    """For a question asked while its source is still being read: is there enough to answer it already?"""
+    question, chosen, history = _asked(body, user)
+    return {"ready": can_answer(question, history, chosen)}
+
+
+@router.post("/ask")
+def ask(body: Question, user: CurrentUser):
+    question, chosen, history = _asked(body, user)
     spend(user, "question")
 
     conversation_id = body.conversation_id or new_id("cnv")

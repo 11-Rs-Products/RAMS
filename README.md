@@ -3,6 +3,8 @@
 Give it a link or a file. It reads the document, follows the links inside from document to document until they
 lead back to something it has already read, and answers questions with the exact passage it used.
 
+It answers by itself: no API key, no language model, no usage limit from anyone else.
+
 This is the server. The website is in the RAMS-Frontend repository.
 
 ## Run it
@@ -16,11 +18,7 @@ cp .env.example .env
 .venv/bin/uvicorn api:app --reload --port 8000
 ```
 
-It works with an empty `.env`: data goes into `rams.db`, and answers are quoted passages. Add `GEMINI_API_KEY`
-for written answers and search by meaning. `.env.example` explains every setting.
-
-To work on the website without a key, run the stand-in model with `.venv/bin/python -m tests.fake_model` and start
-the server with `OPENAI_BASE_URL=http://127.0.0.1:8099/v1`.
+It works with an empty `.env`, and keeps its data in `rams.db`. `.env.example` explains every setting.
 
 ## Check it
 
@@ -43,8 +41,22 @@ Tests need no key and no network. To run them on Postgres, set
 | `server/reading/crawl.py` | Follows links, nearest and most relevant first. |
 | `server/reading/chunk.py` | Splits text at headings and paragraphs, and keeps table headers with their rows. |
 | `server/reading/worker.py` | Runs readings in the background and picks them up after a restart. |
-| `server/answering/index.py` | Search by meaning and by words, combined. |
-| `server/answering/agent.py` | Plans the search, writes the answer, and ties each claim to its passage. |
+| `server/answering/question.py` | Works out what is being asked, what the answer should look like, and what a follow-up carries over. |
+| `server/answering/language.py` | Word forms, sentences, misspellings, and `synonyms.txt`. |
+| `server/answering/index.py` | Finds the passages that cover the question's words and their synonyms. |
+| `server/answering/compose.py` | Picks the sentence, list or table cell that answers it, and writes the reply around it. |
+| `server/answering/digest.py` | Summaries, and the questions suggested for a new source. |
+| `server/answering/agent.py`, `models.py` | The optional route through an outside language model. Off by default. |
+
+### Making answers better
+
+Most wrong answers are one of three things, and each has its place:
+
+- A word it didn't connect ("price" and "fee"): add a line to `synonyms.txt`.
+- The wrong kind of answer (a sentence where a date was wanted): `_shape` in `question.py`, `_SHAPES` in `compose.py`.
+- Messy text from a page or PDF: `extract.py`. Look here first; no engine can answer from broken text.
+
+Add the case to `tests/test_builtin_answers.py`, and prefer rules that would help on documents you haven't seen.
 
 `legacy/` holds the previous version for reference; nothing uses it. `rams/` is the Sanity Studio project.
 
@@ -52,8 +64,7 @@ Tests need no key and no network. To run them on Postgres, set
 
 1. Create a Postgres database and set `DATABASE_URL`. Without it, data sits on the host's disk, which Render and
    similar hosts wipe on every deploy.
-2. Set `ENVIRONMENT=production`, `JWT_SECRET`, `ALLOWED_ORIGINS`, `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID` and
-   `SUPER_ADMIN_EMAILS`.
+2. Set `ENVIRONMENT=production`, `JWT_SECRET`, `ALLOWED_ORIGINS`, `GOOGLE_CLIENT_ID` and `SUPER_ADMIN_EMAILS`.
 3. Start with `uvicorn api:app --host 0.0.0.0 --port $PORT`. `/health` answers when it is ready.
 4. Publish the website at the same time. Its calls match this version only.
 

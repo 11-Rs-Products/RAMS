@@ -6,7 +6,6 @@ loaded once and kept in memory until its text changes.
 import math
 import re
 import threading
-import unicodedata
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 
@@ -14,42 +13,11 @@ import numpy as np
 from sqlalchemy import select
 
 from server.answering import models
+from server.answering.language import close_spelling, words
+from server.answering.question import Term
 from server.config import settings
 from server.db import chunks, documents, many, transaction
 from server.reading.chunk import searchable
-
-_STOP = set("""
-a an and are as at be by can do does for from has have how i if in is it its me my of on or our should so that the
-their then there these they this to was we were what when where which who will with would you your
-""".split())  # noqa: SIM905
-_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
-
-
-def words(text: str) -> list[str]:
-    text = unicodedata.normalize("NFKC", text).lower()
-    found = []
-    for word in re.findall(r"[^\W_]+(?:[.'’-][^\W_]+)*", text):
-        if _CJK.search(word):  # no spaces between words, so index pairs of characters
-            found += [word[i:i + 2] for i in range(max(1, len(word) - 1))]
-            continue
-        parts = re.split(r"[.'’-]", word) if len(word) > 3 else [word]
-        for part in ([word, *parts] if len(parts) > 1 else parts):
-            if part and part not in _STOP:
-                found.append(_stem(part))
-    return found
-
-
-def _stem(word: str) -> str:
-    """Light English stemming: enough that 'approves', 'approved' and 'approval' meet."""
-    if len(word) < 5 or not word.isascii() or not word.isalpha():
-        return word
-    for suffix in ("ations", "ation", "ments", "ment", "ings", "ing", "edly", "ies", "ied", "als", "al", "ers", "er",
-                   "ed", "es", "ly", "s"):
-        if word.endswith(suffix) and len(word) - len(suffix) >= 4:
-            word = word[:-len(suffix)] + ("y" if suffix in ("ies", "ied") else "")
-            break
-    return word.rstrip("e") if len(word) > 4 else word
-
 
 @dataclass
 class Shelf:
@@ -60,6 +28,26 @@ class Shelf:
     lengths: np.ndarray
     documents: dict[str, dict]
     chars: int
+    acronyms: dict[str, frozenset[str]]  # "ccc" -> the words it stands for
+    units: dict[str, list] = field(default_factory=dict)  # passage id -> its sentences and rows, once worked out
+    facts: list[tuple[frozenset[str], dict]] | None = None  # entries of fact boxes: ("launch date", its passage)
+    _headings: dict[str, set[frozenset[str]]] = field(default_factory=dict)
+
+    def path(self, document_id: str) -> list[str]:
+        """Titles of the documents that led to this one, first to last."""
+        titles, parent = [], self.documents[document_id].get("parent_id")
+        while parent in self.documents and len(titles) < 12:
+            titles.insert(0, self.documents[parent]["title"])
+            parent = self.documents[parent].get("parent_id")
+        return titles
+
+    def headings(self, document_id: str) -> set[frozenset[str]]:
+        """Every heading of a document, as sets of words."""
+        if document_id not in self._headings:
+            names = {name for row in self.rows if row["document_id"] == document_id for name in row["heading"].split(" › ")}
+            names |= {name for row in self.rows if row["document_id"] == document_id for name in re.findall(r"^#+ (.+)$", row["text"], re.M)}
+            self._headings[document_id] = {frozenset(words(name)) for name in names if name}
+        return self._headings[document_id]
 
 
 @dataclass
@@ -99,7 +87,7 @@ def _load(source: dict) -> Shelf:
     with transaction() as db:
         papers = {row["id"]: row for row in many(db, select(
             documents.c.id, documents.c.title, documents.c.url, documents.c.kind, documents.c.ordinal,
-            documents.c.char_count, documents.c.source_id).where(
+            documents.c.char_count, documents.c.source_id, documents.c.parent_id).where(
             documents.c.source_id == source["id"], documents.c.generation == source["generation"],
             documents.c.status == "read"))}
         rows = [row for row in many(db, select(chunks).where(*mine)) if row["document_id"] in papers]
@@ -123,7 +111,100 @@ def _load(source: dict) -> Shelf:
             found[word].append((index, count))
     postings = {word: (np.array([i for i, _ in pairs]), np.array([c for _, c in pairs], dtype=np.float32))
                 for word, pairs in found.items()}
-    return Shelf(rows, vectors, postings, lengths, papers, sum(len(row["text"]) for row in rows))
+    return Shelf(rows, vectors, postings, lengths, papers, sum(len(row["text"]) for row in rows), _acronyms(rows))
+
+
+def _acronyms(rows: list[dict]) -> dict[str, frozenset[str]]:
+    """Abbreviations the documents spell out themselves: "CCC (Credit Clearing Capability)", or the other way round."""
+    found: dict[str, frozenset[str]] = {}
+    for row in rows:
+        text = row["text"]
+        for match in re.finditer(r"\(([^()\n]{2,80})\)", text):
+            inside, before = match.group(1).strip(), re.findall(r"[\w&-]+", text[max(0, match.start() - 100):match.start()])
+            if not before:
+                continue
+            if re.fullmatch(r"[A-Z][A-Za-z&]{1,9}", inside):
+                short, names = inside.removesuffix("s"), [part for word in before[-9:] for part in word.split("-") if part]
+                starts = range(len(names) - 1, -1, -1)  # the shortest run of words, ending at the bracket, that fits
+            elif re.fullmatch(r"[A-Z][A-Za-z&]{1,9}", before[-1]):
+                short, names, starts = before[-1], re.findall(r"\w+", inside), range(1)
+            else:
+                continue
+            letters = [letter.lower() for letter in short if letter.isalpha()]
+            for start in starts:
+                left = list(letters)
+                for word in names[start:]:
+                    if left and word[:1].lower() == left[0]:
+                        left.pop(0)
+                if names[start:] and not left and names[start][:1].lower() == letters[0]:
+                    found.setdefault(short.lower(), frozenset(words(" ".join(names[start:]))))
+                    break
+    return {short: full for short, full in found.items() if len(full) > 1}
+
+
+def prepare(shelves: list[Shelf], terms: list[Term]) -> None:
+    """Fits a question's words to these documents: abbreviations spelled out, misspellings matched to a known word."""
+    for term in terms:
+        for shelf in shelves:
+            full = shelf.acronyms.get(term.word)
+            if full:
+                term.phrases.append((full, 0.95))
+            short = next((key for key, value in shelf.acronyms.items() if next(iter(term.forms)) in value), None)
+            if short and all(any(form in other.forms for other in terms) for form in shelf.acronyms[short]):
+                term.forms.setdefault(short, 0.95)
+        if not any(form in shelf.postings for shelf in shelves for form in term.forms):
+            for shelf in shelves:
+                meant = close_spelling(next(iter(term.forms)), shelf.postings)
+                if meant:
+                    term.forms[meant] = 0.9
+                    break
+
+
+def rarities(shelves: list[Shelf], terms: list[Term]) -> list[float]:
+    """How much each word matters. One that appears nowhere counts a little more than the rarest one that does."""
+    each = [rarity(shelves, term) for term in terms]
+    known = [any(form in shelf.postings for shelf in shelves for form in term.forms) for term in terms]
+    most = max((value for value, there in zip(each, known, strict=True) if there), default=max(each, default=1)) * 1.25
+    return [value if there else min(value, most) * (0.5 if term.type_word else 1)
+            for value, there, term in zip(each, known, terms, strict=True)]
+
+
+def rarity(shelves: list[Shelf], term: Term) -> float:
+    """How much finding this word narrows things down."""
+    total = sum(len(shelf.rows) for shelf in shelves)
+    containing = max((sum(len(shelf.postings[form][0]) for shelf in shelves if form in shelf.postings)
+                      for form, value in term.forms.items() if value > 0.5), default=0)
+    return 0.4 + math.log(1 + (total - containing + 0.5) / (containing + 0.5))
+
+
+def find(shelves: list[Shelf], terms: list[Term], limit: int = 14) -> list[Hit]:
+    """The passages that best cover the question's words, counting a word and its synonyms as one."""
+    total = sum(len(shelf.rows) for shelf in shelves)
+    average = sum(float(shelf.lengths.sum()) for shelf in shelves) / max(1, total) or 1
+    found = []
+    for shelf in shelves:
+        score = np.zeros(len(shelf.rows), dtype=np.float32)
+        for term in terms:
+            held = np.zeros(len(shelf.rows), dtype=np.float32)
+            for form, value in term.forms.items():
+                if form in shelf.postings:
+                    where, counts = shelf.postings[form]
+                    held[where] += counts * value
+            for phrase, value in term.phrases:
+                if all(form in shelf.postings for form in phrase):
+                    together = np.ones(len(shelf.rows), dtype=np.float32) * 9
+                    for form in phrase:
+                        counts = np.zeros(len(shelf.rows), dtype=np.float32)
+                        counts[shelf.postings[form][0]] = shelf.postings[form][1]
+                        together = np.minimum(together, counts)
+                    held += together * value
+            if held.any():
+                score += term.weight * rarity(shelves, term) * held * 2.2 / (held + 1.2 * (0.25 + 0.75 * shelf.lengths / average))
+        for index in np.argsort(-score, kind="stable")[:limit]:
+            if score[index] > 0:
+                row = shelf.rows[index]
+                found.append(Hit(row, shelf.documents[row["document_id"]], float(score[index])))
+    return sorted(found, key=lambda hit: -hit.score)[:limit]
 
 
 def everything(shelves: list[Shelf]) -> list[Hit]:

@@ -51,7 +51,7 @@ def split(text: str, pages: list[tuple[int, int]] | None = None) -> list[Passage
             passages.append(Passage(heading, "", text[start:end], start, end, page_at(start)))
         start = end = -1
 
-    for block in _blocks(text):
+    for block in blocks(text):
         size = block.end - block.start
         if block.kind == "heading":
             if start >= 0 and end - start >= SMALL:
@@ -85,8 +85,29 @@ def _only_headings(text: str) -> bool:
     return all(not line.strip() or line.startswith("#") for line in text.split("\n"))
 
 
-def _blocks(text: str):
+def blocks(text: str):
     """Yields headings, tables, code and paragraphs (a list is one paragraph) with their offsets."""
+    waiting = None  # a short line that may turn out to be the heading of what follows
+    for block in _marked_blocks(text):
+        if waiting:
+            body = text[block.start:block.end]
+            if block.kind == "table" or (block.kind == "text" and (len(body) > 70 or "\n" in body)):
+                waiting.kind, waiting.level = "heading", 7
+            yield waiting
+            waiting = None
+        if block.kind == "text" and _TITLE_LINE.fullmatch(text[block.start:block.end]):
+            waiting = block
+        else:
+            yield block
+    if waiting:
+        yield waiting
+
+
+# Up to nine words, starting with a capital, without the punctuation of a sentence, list or link.
+_TITLE_LINE = re.compile(r"(?=.{4,70}$)[A-Z\u00c0-\u00de][^\s|:;.!?\[\]]*(?: [^\s|:;.!?\[\]]+){0,8}")
+
+
+def _marked_blocks(text: str):
     position, current = 0, None
     in_code = False
     for line in text.splitlines(keepends=True):

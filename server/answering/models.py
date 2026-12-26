@@ -1,7 +1,6 @@
-"""Everything that talks to a language model.
+"""Everything that talks to an outside language model. Off by default: `compose` answers without one.
 
-Gemini is the default. Any OpenAI-compatible server works too (OpenRouter, AI Pipe, Ollama, vLLM).
-With no model configured the app still reads and searches, and answers with the closest passages.
+With USE_LANGUAGE_MODEL on and a key set, Gemini or any OpenAI-compatible server writes the answers instead.
 """
 import functools
 import io
@@ -25,6 +24,8 @@ class ModelProblem(Exception):
 
 
 def provider() -> str:
+    if not settings.use_language_model:
+        return ""
     if settings.gemini_api_key:
         return "gemini"
     return "openai" if settings.openai_base_url or settings.openai_api_key else ""
@@ -32,7 +33,7 @@ def provider() -> str:
 
 def embedding_model() -> str:
     """Names the vectors, so vectors from different models are never compared."""
-    if settings.gemini_api_key:
+    if provider() == "gemini":
         return f"{settings.gemini_embedding_model}@{settings.embedding_dimensions}"
     return settings.openai_embedding_model if provider() == "openai" else ""
 

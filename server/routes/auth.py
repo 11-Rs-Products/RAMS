@@ -24,7 +24,7 @@ class Refresh(BaseModel):
 @router.get("/config")
 def config():
     return {"google_client_id": settings.google_client_id, "guests": settings.allow_guests,
-            "model_connected": bool(models.provider())}
+            "outside_model": bool(models.provider())}
 
 
 @router.post("/auth/guest")

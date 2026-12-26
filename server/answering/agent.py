@@ -1,5 +1,7 @@
 """Answers a question from the documents that were read.
 
+`compose` does this by itself. The rest of this file is for servers that have switched on an outside language model:
+
 1. Work out what is being asked (follow-ups rewritten, big questions split into several searches).
 2. Gather passages. Small sources go in whole; larger ones are searched.
 3. Write the answer, citing passages. If the passages fall short the model asks for another search
@@ -13,7 +15,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from server.answering import models
-from server.answering.index import Hit, Shelf, everything, search, shelf, with_neighbours, words
+from server.answering.compose import compose
+from server.answering.index import Hit, Shelf, everything, search, shelf, with_neighbours
+from server.answering.language import words
+from server.answering.question import read_question, tidied
 from server.config import settings
 
 MORE_SEARCHES = 2
@@ -56,7 +61,7 @@ def answer(question: str, history: list[dict], sources: list[dict]) -> Iterator[
         yield Event("done", {"citations": []})
         return
     if not models.provider():
-        yield from _closest_passages(question, shelves)
+        yield from _by_itself(question, history, shelves)
         return
 
     small = sum(item.chars for item in shelves) <= settings.full_context_chars
@@ -84,7 +89,7 @@ def answer(question: str, history: list[dict], sources: list[dict]) -> Iterator[
             written += piece
             yield Event("delta", {"text": piece})
         if wanted is None:
-            yield Event("done", {"citations": _citations(written, passages)})
+            yield Event("done", {"citations": _with_paths(_citations(written, passages), shelves)})
             return
         yield Event("status", {"text": f"Looking further: {wanted[0]}"})
         more = with_neighbours(shelves, search(shelves, wanted, limit=16), strongest=4)
@@ -234,21 +239,27 @@ def _supporting(text: str, claim: str) -> tuple[int, int]:
     return spans[first][0], spans[last][1]
 
 
-def _closest_passages(question: str, shelves: list[Shelf]) -> Iterator[Event]:
-    hits = search(shelves, [question], limit=10)
-    if not hits:
-        yield Event("delta", {"text": "Nothing in these documents matches those words. Try the words the document itself would use."})
-        yield Event("done", {"citations": []})
-        return
-    yield Event("delta", {"text": "No language model is connected, so here are the closest passages as they were written.\n\n"})
-    citations = []
-    for hit in hits:
-        found = _citation(len(citations) + 1, hit, question)
-        if found["quote"].startswith("#") and len(hits) > 1:  # a heading on its own says nothing
-            continue
-        citations.append(found)
-        quote = re.sub(r"\s*\n\s*", " ", found["quote"])
-        yield Event("delta", {"text": f"> {quote} [{found['number']}]\n\n"})
-        if len(citations) == 3:
-            break
-    yield Event("done", {"citations": citations})
+def can_answer(question: str, history: list[dict], sources: list[dict]) -> bool:
+    """Whether what has been read so far already holds a clear answer, so nobody has to wait for the rest."""
+    if models.provider():
+        return False
+    shelves = [made for made in (shelf(source) for source in sources) if made.rows]
+    asked = read_question(tidied(question))
+    if not shelves or any(item.kind in ("summary", "compare") or item.extreme for item in asked):
+        return False  # these need everything
+    reply = compose(question, history, shelves)
+    return reply.found and bool(reply.citations)
+
+
+def _by_itself(question: str, history: list[dict], shelves: list[Shelf]) -> Iterator[Event]:
+    reply = compose(question, history, shelves)
+    yield Event("delta", {"text": reply.text})
+    yield Event("done", {"citations": _with_paths(reply.citations, shelves)})
+
+
+def _with_paths(citations: list[dict], shelves: list[Shelf]) -> list[dict]:
+    """Adds the documents that led to each one cited."""
+    for item in citations:
+        home = next((shelf for shelf in shelves if item["document_id"] in shelf.documents), None)
+        item["path"] = home.path(item["document_id"]) if home else []
+    return citations

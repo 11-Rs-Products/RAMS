@@ -10,7 +10,8 @@ from dataclasses import dataclass
 
 from sqlalchemy import delete, func, insert, select, update
 
-from server.answering import models
+from server.answering import digest, models
+from server.answering.index import shelf
 from server.config import settings
 from server.db import chunks, documents, links, many, new_id, now, one, sources, transaction, users
 from server.reading.chunk import searchable, split
@@ -375,6 +376,15 @@ def _read_scan(scan: ScannedPdf, body: bytes) -> Extracted:
 
 def _introduce(source_id: str, generation: int) -> None:
     """A two-line summary and some first questions, so the person knows what they have."""
+    if not models.provider():
+        with transaction() as db:
+            source = one(db, select(sources).where(sources.c.id == source_id))
+        if source:
+            made = digest.introduce(shelf(source))  # also gets the source ready for its first question
+            with transaction() as db:
+                db.execute(update(sources).where(sources.c.id == source_id).values(
+                    summary=made["summary"], questions=made["questions"]))
+        return
     with transaction() as db:
         read = many(db, select(documents.c.title, documents.c.text).where(
             documents.c.source_id == source_id, documents.c.generation == generation, documents.c.status == "read")

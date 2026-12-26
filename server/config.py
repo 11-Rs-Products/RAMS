@@ -58,7 +58,8 @@ class Settings:
     # The header your host sets to the visitor's address, such as CF-Connecting-IP.
     client_ip_header: str = _text("CLIENT_IP_HEADER")
 
-    # Models
+    # RAMS answers by itself. An outside language model is only used when this is switched on as well as given a key.
+    use_language_model: bool = _flag("USE_LANGUAGE_MODEL", False)
     gemini_api_key: str = _text("GEMINI_API_KEY")
     gemini_answer_model: str = _text("GEMINI_ANSWER_MODEL", "gemini-helium")
     gemini_fast_model: str = _text("GEMINI_FAST_MODEL", "gemini-3.5-flash-lite")
@@ -85,9 +86,9 @@ class Settings:
     max_cached_chunks: int = _int("MAX_CACHED_CHUNKS", 40_000)
 
     guest: Allowance = Allowance(
-        _int("GUEST_QUESTIONS_PER_DAY", 20), _int("GUEST_SOURCES_PER_DAY", 5), _int("GUEST_PAGES_PER_SOURCE", 25))
+        _int("GUEST_QUESTIONS_PER_DAY", 300), _int("GUEST_SOURCES_PER_DAY", 10), _int("GUEST_PAGES_PER_SOURCE", 25))
     member: Allowance = Allowance(
-        _int("MEMBER_QUESTIONS_PER_DAY", 200), _int("MEMBER_SOURCES_PER_DAY", 40), _int("MEMBER_PAGES_PER_SOURCE", 150))
+        _int("MEMBER_QUESTIONS_PER_DAY", 3000), _int("MEMBER_SOURCES_PER_DAY", 60), _int("MEMBER_PAGES_PER_SOURCE", 150))
 
     def allowance(self, role: str) -> Allowance:
         return self.guest if role == "guest" else self.member

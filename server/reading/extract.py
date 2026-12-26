@@ -97,7 +97,9 @@ _CHROME = ["nav", "footer", "aside", "header"]
 _CHROME_ROLES = {"navigation", "banner", "contentinfo", "search", "complementary", "dialog"}
 _CHROME_NAME = re.compile(
     r"(^|[-_ ])(cookie|consent|breadcrumbs?|sidebar|side-nav|navbar|site-nav|toc|share|social|newsletter|advert|ads|"
-    r"skip-link|pagination|related-posts|comments?|browse|prevnext|pager|mw-editsection|navbox|reflist)([-_ ]|$)", re.I)
+    r"skip-link|pagination|related-posts|comments?|browse|prevnext|pager|mw-editsection|navbox|reflist|references|"
+    r"interlanguage-link|vector-menu|portlet-lang|wb-langlinks-edit|hatnote|shortdescription|noprint|ambox|sitesub|catlinks|printfooter|authority-control|"
+    r"language-(?:list|picker|switcher|selector))([-_ ]|$)", re.I)
 _BLOCKS = {"p", "div", "section", "article", "main", "ul", "ol", "table", "pre", "blockquote", "h1", "h2", "h3", "h4",
            "h5", "h6", "dl", "figure", "details", "hr", "body", "center", "address", "figcaption", "summary", "header",
            "footer", "aside", "nav", "tbody", "li", "dt", "dd", "fieldset"}
@@ -159,8 +161,12 @@ def _drop_furniture(root: Tag) -> None:
         hidden = "hidden" in attrs or attrs.get("aria-hidden") == "true" or re.search(
             r"display:\s*none", str(attrs.get("style") or ""))
         chrome = (tag.name in _CHROME and not tag.find("h1")) or attrs.get("role") in _CHROME_ROLES or (
-            tag.name in ("div", "ul", "section", "span", "table") and _CHROME_NAME.search(names))
-        if hidden or (chrome and len(tag.get_text(" ", strip=True)) < total * 0.5):
+            tag.name in ("div", "ul", "ol", "li", "section", "span", "table") and _CHROME_NAME.search(names))
+        # "[12]" pointing at a footnote, and "Skip to content".
+        said = tag.get_text(strip=True) if tag.name in ("sup", "a") else ""
+        marker = (tag.name == "sup" and re.fullmatch(r"\[[^\]]{1,30}\]", said)) or (
+            tag.name == "a" and str(attrs.get("href") or "").startswith("#") and re.match(r"skip\b", said, re.I))
+        if hidden or marker or (chrome and len(tag.get_text(" ", strip=True)) < total * 0.5):
             tag.decompose()
 
 
@@ -177,7 +183,7 @@ class _HtmlWriter:
         run: list = []  # consecutive inline children form one paragraph
 
         def flush() -> None:
-            self._add(self._inline_all(run))
+            self._add(re.sub(r" *\n *", "\n", re.sub(r" {2,}", " ", self._inline_all(run))))
             run.clear()
 
         for child in node.children:
@@ -189,7 +195,7 @@ class _HtmlWriter:
         flush()
 
     def _add(self, text: str) -> None:
-        text = text.strip()
+        text = re.sub(r"^[•▪●◦‣]\s*", "- ", text.strip())
         if text:
             self._blocks.append(text)
 
@@ -220,26 +226,96 @@ class _HtmlWriter:
             if item.name != "li":
                 lines += self._list(item, depth + 1)
                 continue
-            nested = [child for child in item.children if isinstance(child, Tag) and child.name in ("ul", "ol")]
-            text = _one_line(self._inline_all(child for child in item.children if child not in nested))
-            if text:
-                mark = f"{number}." if tag.name == "ol" else "-"
-                lines.append(f"{'  ' * depth}{mark} {text}")
-                number += 1
-            for child in nested:
-                lines += self._list(child, depth + 1)
+            mark, run = f"{number}." if tag.name == "ol" else "-", []
+
+            def flush() -> None:
+                nonlocal mark, number
+                text = _one_line(self._inline_all(run))  # noqa: B023
+                run.clear()  # noqa: B023
+                if text:
+                    lines.append(f"{'  ' * depth}{mark} {text}" if mark else f"{'  ' * (depth + 1)}{text}")  # noqa: B023
+                    number += bool(mark)
+                    mark = ""
+
+            for child in self._item_parts(item):
+                if isinstance(child, Tag) and child.name in ("ul", "ol"):
+                    flush()
+                    lines += self._list(child, depth + 1)
+                elif isinstance(child, Tag) and child.name == "pre":
+                    flush()
+                    lines += ["```", *child.get_text().strip("\n").split("\n"), "```"]
+                elif isinstance(child, Tag) and child.name == "p" and run:
+                    flush()
+                    run.append(child)
+                else:
+                    run.append(child)
+            flush()
         return lines
 
+    def _item_parts(self, item: Tag):
+        """The pieces of a list entry in order, looking inside wrappers that hold lists, code or paragraphs."""
+        for child in item.children:
+            if isinstance(child, Tag) and child.name in ("div", "section", "span") and child.find(["ul", "ol", "pre", "p"]):
+                yield from self._item_parts(child)
+            else:
+                yield child
+
     def _table(self, tag: Tag) -> None:
-        rows = [[_one_line(self._inline(cell)) for cell in row.find_all(["th", "td"], recursive=False)]
-                for row in tag.find_all("tr") if row.find_parent("table") is tag]
-        rows = [row for row in rows if any(row)]
+        rows = [row for row in tag.find_all("tr") if row.find_parent("table") is tag]
         if not rows:
             return
-        if max(len(row) for row in rows) == 1 or tag.find("table"):  # a table used for layout
+        widest = max(len(row.find_all(["th", "td"], recursive=False)) for row in rows)
+        if widest <= 1 or tag.find("table"):  # a table used for layout
             self.walk_cells(tag)
         else:
-            self._add(table(rows))
+            self._add(table(*self._grid(rows)))
+
+    def _grid(self, rows: list[Tag]) -> tuple[list[list[str]], bool]:
+        """Every row with cells that span several columns or rows repeated in each, and whether the first is a header."""
+        grid: list[list[str]] = []
+        kinds: list[tuple[bool, bool]] = []  # for each row: all its cells are headings, one cell covers several columns
+        hanging: dict[int, tuple[int, str]] = {}  # column -> rows still to fill, text
+        for row in rows:
+            cells = row.find_all(["th", "td"], recursive=False)
+            line: list[str] = []
+
+            def fill() -> None:
+                while len(line) in hanging:  # noqa: B023
+                    left, held = hanging.pop(len(line))  # noqa: B023
+                    if left > 1:
+                        hanging[len(line)] = (left - 1, held)  # noqa: B023
+                    line.append(held)  # noqa: B023
+
+            for cell in cells:
+                fill()
+                text = _one_line(self._inline(cell))
+                across, down = (min(int(cell[name]), 60) if str(cell.get(name)).isdigit() else 1
+                                for name in ("colspan", "rowspan"))
+                for step in range(max(1, across)):
+                    if down > 1:
+                        hanging[len(line)] = (down - 1, text)
+                    line.append(text if step == 0 or len(cells) > 1 else "")  # a title across the whole table is said once
+            fill()
+            if any(line):
+                grid.append(line)
+                heads = all(cell.name == "th" for cell in cells) or row.find_parent("thead") is not None
+                spans = any(str(cell.get("colspan")).isdigit() and int(cell["colspan"]) > 1 for cell in cells)
+                kinds.append((heads, spans))
+        if not grid:
+            return [], False
+        top = 0
+        while top < len(grid) - 1 and kinds[top][0] and top < 3:
+            top += 1
+        if not top and not any(row.find("th") for row in rows):
+            top = 1 if _looks_like_header(grid) else 0
+            if top and kinds[0][1] and len(grid) > 2 and len([cell for cell in grid[0] if cell]) > 1:
+                top = 2  # groups of columns, named again underneath
+        if top > 1:
+            width = max(map(len, grid[:top]))
+            merged = [" – ".join(dict.fromkeys(row[i] for row in grid[:top] if i < len(row) and row[i]))
+                      for i in range(width)]
+            return [merged, *grid[top:]], True
+        return grid, top == 1
 
     def walk_cells(self, tag: Tag) -> None:
         for cell in tag.find_all(["td", "th"]):
@@ -247,14 +323,16 @@ class _HtmlWriter:
                 self.walk(cell)
 
     def _inline_all(self, nodes) -> str:
-        return "".join(self._inline(node) if isinstance(node, Tag) else str(node)
+        # Line breaks in the page's source are only spaces; a real one is a <br>.
+        return "".join(self._inline(node) if isinstance(node, Tag) else re.sub(r"\s+", " ", node)
                        for node in nodes if isinstance(node, Tag) or type(node) is NavigableString)
 
     def _inline(self, tag: Tag) -> str:
         if tag.name == "br":
             return "\n"
         if tag.name == "img":
-            alt = (tag.get("alt") or "").strip()
+            icon = tag.find_parent(["a", "td", "th"])  # or a thumbnail
+            alt = "" if icon else (tag.get("alt") or "").strip()
             return f"[Image: {alt}]" if len(alt) > 12 else ""
         inner = re.sub(r"[ \t\r\f\v\xa0]+", " ", self._inline_all(tag.children))
         if tag.name == "a" and tag.get("href"):
@@ -274,8 +352,24 @@ class _HtmlWriter:
         return inner
 
 
-def table(rows: list[list[str]]) -> str:
+def _looks_like_header(grid: list[list[str]]) -> bool:
+    """False when the first row is an ordinary row, such as a price list that starts straight away."""
+    if len(grid) < 2:
+        return False
+    for column, cell in enumerate(grid[0]):
+        below = [row[column] for row in grid[1:] if column < len(row) and row[column]]
+        figures = sum(bool(re.search(r"\d", text)) for text in below)
+        if re.search(r"\d", cell) and below and figures >= len(below) * 0.6:
+            return False
+    return True
+
+
+def table(rows: list[list[str]], header: bool = True) -> str:
+    if not rows:
+        return ""
     width = max(len(row) for row in rows)
+    if not header:
+        rows = [[""] * width, *rows]
     lines = []
     for index, row in enumerate(rows):
         cells = [cell.replace("|", "\\|") for cell in row] + [""] * (width - len(row))
