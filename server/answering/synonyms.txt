@@ -1,0 +1,231 @@
+# Words people use for the same thing, one group to a line. A question word also finds the others in its group.
+# Keep groups tight: a loose one brings back passages about something else.
+
+# Money
+cost, price, fee, charge, fare, tariff, rate, expense, amount
+pay, payment, paid, payable
+salary, wage, pay, earnings, compensation, remuneration, stipend
+refund, reimburse, reimbursement, money back, repay
+free, no charge, free of charge, complimentary
+discount, concession, waiver, reduction, rebate
+fine, penalty, surcharge, late fee
+budget, funding, cost
+invoice, bill, receipt
+deposit, advance, down payment
+insurance, cover, coverage, insured
+tax, duty, levy, vat, gst
+buy, purchase, order, procure
+sell, sale, sold
+scholarship, bursary, financial aid, fee support, grant, fee waiver
+cheap, inexpensive, low cost, affordable
+expensive, costly
+income, earnings, revenue
+profit, margin, earnings
+subscription, membership, plan
+bonus, incentive, reward
+
+# Time
+start, begin, commence, launch, open, onset
+end, finish, close, conclude, expire, terminate
+deadline, due date, last date, closing date, cut-off, due
+duration, length, period, time, long
+delay, late, later, overdue, postpone
+schedule, timetable, calendar, timeline, dates
+annual, yearly, every year, each year, per year
+monthly, every month, each month, per month
+weekly, every week, each week, per week
+daily, every day, each day, per day
+quarterly, every quarter
+hour, hrs, hr
+minute, mins, min
+early, advance, beforehand, ahead
+holiday, leave, vacation, time off, annual leave, day off
+weekend, saturday, sunday
+soon, quickly, fast, urgent, immediate
+extend, extension, prolong, longer
+renew, renewal, renewed
+valid, validity, expire, expiry
+semester, term
+birthday, date of birth, dob
+
+# People and organisations
+employee, worker, staff, personnel
+employer, company, organisation, firm
+company, organisation, organization, firm, business
+boss, manager, supervisor, line manager, head
+ceo, chief executive, managing director
+hr, human resources, personnel
+student, learner, pupil, candidate
+teacher, instructor, professor, faculty, lecturer, tutor
+applicant, candidate, apply, application
+customer, client, buyer, user
+founder, founded, establish, co-founder, set up
+author, write, wrote, written, writer
+child, children, kid, minor
+parent, guardian, mother, father
+doctor, gp, physician, clinician
+team, group, department, division, unit
+owner, own, belong
+member, membership
+contact, reach, email, phone, call, get in touch, helpline
+phone, telephone, mobile, contact number, call
+email, e-mail, mail
+address, location, office
+representative, agent, delegate
+person, people, individual
+responsible, in charge, accountable, responsibility
+operator, operate, run, agency
+manufacturer, make, maker, manufacture, build, built, produce
+
+# Doing things
+apply, application, applicant, register, enrol
+register, registration, enrol, enroll, enrolment, sign up, join
+submit, send, file, hand in, turn in, submission
+approve, approval, authorise, authorize, sign off, permission, consent, sanction
+allow, permit, permission, can, may, allowed, permitted
+forbid, prohibit, not allowed, ban, banned, must not, cannot, may not
+require, requirement, need, must, mandatory, necessary, compulsory, obligatory, required
+optional, not required, voluntary
+eligible, eligibility, qualify, entitled, who can apply, criteria
+entitlement, entitled, allowance, eligible
+cancel, cancellation, withdraw, call off, terminate
+change, amend, modify, update, edit, alter, revise
+return, bring back, give back, hand back, send back, come back
+borrow, loan, lend, rent, hire
+lost, stolen, missing, lose
+damage, broken, damaged, break, faulty
+replace, replacement, substitute
+fix, repair, resolve, solve
+complain, complaint, grievance, dispute, appeal
+report, notify, inform, tell
+choose, select, pick, opt
+get, obtain, receive, collect
+deliver, delivery, courier, ship, shipping, post, send
+travel, trip, journey, distance, driven, drive, go
+drive, driven, driving
+visit, come, attend, attendance
+leave, resign, quit, exit
+sack, fire, dismiss, dismissal, terminate, fired
+pass, clear, qualify, succeed
+fail, not pass, failure, unsuccessful
+repeat, retake, redo, resit
+check, verify, verification, confirm, validate
+calculate, work out, compute, calculation, determine, decide, decided
+use, usage, utilise, utilize, used
+create, make, set up, produce, develop
+delete, remove, erase
+install, set up, setup
+download, get
+log in, login, sign in, access
+connect, link, join
+store, save, keep
+protect, secure, safety, security
+prevent, avoid, stop
+increase, rise, grow, raise, higher
+decrease, reduce, fall, drop, lower, decline, cut
+affect, influence, impact, effect, factor, depend
+cause, reason, because, due to, lead to, result
+discover, find, found, discovery, identify, show, demonstrate
+invent, invention, develop, create
+complete, completion, finish, successful
+travel, move
+climb, ascent, ascend, summit, scale
+born, birth
+die, death, dead, fatality, kill
+old, age, aged
+carry, contain, include, have, equipped
+contain, include, consist, comprise, made of
+consist, comprise, structure, composed
+land, landing, touchdown
+launch, liftoff, lift-off, launched
+crash, fail, failure, failed
+happen, occur, take place, consequence, result
+celebrate, celebration
+
+# Things
+document, paperwork, certificate, proof
+proof, evidence, certificate
+certificate, certification
+id, identification, identity, photo id
+rule, regulation, policy, guideline, law
+goal, objective, aim, purpose, target
+purpose, objective, aim, goal, reason
+benefit, advantage, perk, pro
+disadvantage, drawback, limitation, con, weakness
+risk, danger, hazard
+problem, issue, error, trouble, bug
+step, process, procedure, method, how to
+method, approach, technique, way
+type, kind, category, sort
+level, stage, grade, tier
+part, component, element, section, module
+instrument, payload, sensor, equipment, device
+equipment, tool, gear, device, kit
+rocket, launcher, launch vehicle
+mass, weight, weigh, heavy
+size, dimension, big, large, width, height
+speed, velocity, fast
+distance, far, range
+height, altitude, tall, elevation
+temperature, hot, cold, heat
+power, energy, electricity, watt
+area, region, zone
+name, called, known as, named, title
+place, location, site, venue, where, spot
+country, nation
+city, town
+building, premises, office
+accommodation, hotel, lodging, housing, hostel, stay
+food, meal, catering, lunch, dinner
+car, vehicle, automobile
+flight, plane, air travel
+train, rail
+exam, test, examination, assessment, quiz
+score, mark, grade, result, points
+course, class, subject, module
+syllabus, curriculum, course content
+prerequisite, pre-requisite, requirement
+programme, program
+degree, qualification
+result, outcome, finding, conclusion
+accuracy, performance, score
+dataset, data set, corpus, data
+model, architecture
+hardware, gpu, processor, machine
+language, translation
+picture, photo, image, photograph
+version, edition, release
+feature, capability, function
+password, passcode, pin
+website, web site, site, url, link, online
+form, application form
+code, id, number
+job, role, position, post, vacancy
+work, job, employment
+illness, sick, sickness, ill, disease
+sick note, fit note, medical certificate, doctor's note
+medicine, drug, medication
+symptom, sign
+treatment, treat, therapy, cure
+side effect, adverse effect
+product, output, result, produce
+input, reactant, raw material
+pigment, colour, color
+maximum, max, limit, upper limit, at most, up to, cap
+minimum, min, at least, lowest
+limit, cap, maximum, restriction
+total, overall, sum, altogether
+average, mean
+half, 50%
+main, primary, key, principal, major, chief
+important, key, essential, critical, significant
+different, difference, differ, distinction
+similar, same, alike
+new, recent, latest
+old, previous, former, earlier
+usual, normal, standard, typical, common
+preferred, recommended, best, should, advised
+bad, poor, wrong
+abroad, overseas, foreign, outside
+near, close, nearby
+about, regarding, concerning
