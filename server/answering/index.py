@@ -19,6 +19,7 @@ from server.config import settings
 from server.db import chunks, documents, many, transaction
 from server.reading.chunk import searchable
 
+
 @dataclass
 class Shelf:
     """One source, ready to search."""
@@ -29,8 +30,11 @@ class Shelf:
     documents: dict[str, dict]
     chars: int
     acronyms: dict[str, frozenset[str]]  # "ccc" -> the words it stands for
+    spelled: dict[str, str] = field(default_factory=dict)  # "ccc" -> "Credit Clearing Capability"
     units: dict[str, list] = field(default_factory=dict)  # passage id -> its sentences and rows, once worked out
     facts: list[tuple[frozenset[str], dict]] | None = None  # entries of fact boxes: ("launch date", its passage)
+    _intro: dict[str, set[str]] = field(default_factory=dict)
+    _marked: dict[str, bool] = field(default_factory=dict)
     _headings: dict[str, set[frozenset[str]]] = field(default_factory=dict)
 
     def path(self, document_id: str) -> list[str]:
@@ -40,6 +44,20 @@ class Shelf:
             titles.insert(0, self.documents[parent]["title"])
             parent = self.documents[parent].get("parent_id")
         return titles
+
+    def introduction(self, document_id: str) -> set[str]:
+        """The first passages of prose in a document. A long fact box can come before them."""
+        if document_id not in self._intro:
+            prose = [row["id"] for row in self.rows if row["document_id"] == document_id and row["ordinal"] < 30 and sum(
+                len(line) for line in row["text"].split("\n") if line.strip() and not line.lstrip().startswith(("|", "#", "-", "*"))) > 200]
+            self._intro[document_id] = set(prose[:3]) or {row["id"] for row in self.rows if row["document_id"] == document_id and row["ordinal"] < 2}
+        return self._intro[document_id]
+
+    def marked(self, document_id: str) -> bool:
+        """Whether a document marks its headings, rather than just setting them on lines of their own."""
+        if document_id not in self._marked:
+            self._marked[document_id] = sum(len(re.findall(r"^#{1,6} \S", row["text"], re.M)) for row in self.rows if row["document_id"] == document_id) >= 4
+        return self._marked[document_id]
 
     def headings(self, document_id: str) -> set[frozenset[str]]:
         """Every heading of a document, as sets of words."""
@@ -111,12 +129,13 @@ def _load(source: dict) -> Shelf:
             found[word].append((index, count))
     postings = {word: (np.array([i for i, _ in pairs]), np.array([c for _, c in pairs], dtype=np.float32))
                 for word, pairs in found.items()}
-    return Shelf(rows, vectors, postings, lengths, papers, sum(len(row["text"]) for row in rows), _acronyms(rows))
+    return Shelf(rows, vectors, postings, lengths, papers, sum(len(row["text"]) for row in rows), *_acronyms(rows))
 
 
-def _acronyms(rows: list[dict]) -> dict[str, frozenset[str]]:
+def _acronyms(rows: list[dict]) -> tuple[dict[str, frozenset[str]], dict[str, str]]:
     """Abbreviations the documents spell out themselves: "CCC (Credit Clearing Capability)", or the other way round."""
     found: dict[str, frozenset[str]] = {}
+    written: dict[str, str] = {}
     for row in rows:
         text = row["text"]
         for match in re.finditer(r"\(([^()\n]{2,80})\)", text):
@@ -136,10 +155,19 @@ def _acronyms(rows: list[dict]) -> dict[str, frozenset[str]]:
                 for word in names[start:]:
                     if left and word[:1].lower() == left[0]:
                         left.pop(0)
-                if names[start:] and not left and names[start][:1].lower() == letters[0]:
-                    found.setdefault(short.lower(), frozenset(words(" ".join(names[start:]))))
+                if names[start:] and not left and names[start][:1].lower() == letters[0] and len(names) - start <= len(letters) + 2:
+                    if short.lower() not in found:
+                        found[short.lower()] = frozenset(words(" ".join(names[start:])))
+                        written[short.lower()] = " ".join(names[start:])
                     break
-    return {short: full for short, full in found.items() if len(full) > 1}
+            else:  # "Deoxyribonucleic acid (DNA)" opens a sentence, and starts and ends with the right letters
+                opening = re.search(r"(?:^|[.\n]\s*)([A-Z][\w-]+(?: [\w-]+){0,4})\s*$", text[max(0, match.start() - 80):match.start()])
+                name = opening.group(1).split() if opening and short == inside.removesuffix("s") else []
+                if name and name[0][0].lower() == letters[0] and name[-1][0].lower() == letters[-1] and short.lower() not in found:
+                    found[short.lower()] = frozenset(words(" ".join(name)))
+                    written[short.lower()] = " ".join(name)
+    kept = {short: full for short, full in found.items() if len(full) > 1}
+    return kept, {short: written[short] for short in kept}
 
 
 def prepare(shelves: list[Shelf], terms: list[Term]) -> None:

@@ -126,12 +126,16 @@ decrease, reduce, fall, drop, lower, decline, cut
 affect, influence, impact, effect, factor, depend
 cause, reason, because, due to, lead to, result
 discover, find, found, discovery, identify, show, demonstrate
-invent, invention, develop, create
+invent, invention, develop, create, conceptualise, conceptualize, devise
 complete, completion, finish, successful
 travel, move
 climb, ascent, ascend, summit, scale
 born, birth
-die, death, dead, fatality, kill
+remain, left
+compare, comparison
+die, death, dead, fatality
+kill, murder, assassinate, shoot, shot
+wife, husband, spouse, married, marry
 old, age, aged
 carry, contain, include, have, equipped
 contain, include, consist, comprise, made of
@@ -207,6 +211,11 @@ sick note, fit note, medical certificate, doctor's note
 medicine, drug, medication
 symptom, sign
 treatment, treat, therapy, cure
+prevention, prevent
+diagnosis, diagnose, diagnosed
+famous, renowned, celebrated, notable
+producer, produce, production, grower
+health, medical
 side effect, adverse effect
 product, output, result, produce
 input, reactant, raw material
@@ -229,3 +238,9 @@ bad, poor, wrong
 abroad, overseas, foreign, outside
 near, close, nearby
 about, regarding, concerning
+contagious, infectious, catching
+release, launch, publish, first appeared, debut
+design, designed by, create, invent, develop
+eat, feed, prey, hunt, diet
+world war 2, ww2, wwii, world war ii, second world war
+world war 1, ww1, wwi, world war i, first world war

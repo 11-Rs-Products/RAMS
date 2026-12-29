@@ -7,7 +7,7 @@ from pathlib import Path
 STOP = frozenset("""
 a an and are as at be been being but by can could did do does for from had has have he her his how i if in into is it its me my
 of on or our shall she should so than that the their them then there these they this those to us was we were what when where
-which who whom whose why will with would you your yours mine myself yourself himself herself itself ourselves themselves someone's am im i'm it's don't doesn't isn't aren't
+which who whom whose why will with would you your yours mine myself yourself ones himself herself itself ourselves themselves someone's am im i'm it's don't doesn't isn't aren't
 """.split())  # noqa: SIM905
 
 # Common in questions, but says little about what the answer looks like.
@@ -18,7 +18,7 @@ information just kind know let like list long look make many maximum mean means 
 need needed needs number often one only other please possible question really related say says show some
 something sort specific take takes taken tell text thing things time total try type use used using want way work
 able may might per very own have need someone anyone out can't cannot compare comparison between
-difference versus vs if name names named called title word words stand stands people person
+difference versus vs if name names named called title word words stand stands people person become becomes became
 """.split())  # noqa: SIM905
 
 # These name the document itself in "what is this paper about?", and are ordinary words in "which documents do I need?".
@@ -33,9 +33,13 @@ _IRREGULAR = {
     "chosen": "choose", "came": "come", "went": "go", "gone": "go", "knew": "know", "known": "know", "driven": "drive",
     "drove": "drive", "grew": "grow", "grown": "grow", "broke": "break", "broken": "break", "stolen": "steal", "stole": "steal",
     "fell": "fall", "fallen": "fall", "rose": "rise", "risen": "rise", "criteria": "criterion", "analyses": "analysis",
-    "dying": "die", "died": "die", "dies": "die", "lying": "lie", "tying": "tie", "taking": "take", "having": "have", "coming": "come", "wives": "wife",
-    "lives": "life", "leaves": "leave", "halves": "half", "indices": "index", "matrices": "matrix", "ins": "in",
+    "dying": "die", "died": "die", "dies": "die", "lying": "lie", "tying": "tie", "taking": "take", "having": "have", "coming": "come", "wives": "wife", "won": "win", "fought": "fight", "caught": "catch", "ate": "eat", "eaten": "eat",
+    "leaves": "leave", "halves": "half", "indices": "index", "matrices": "matrix", "ins": "in",
 }
+# Short verbs whose endings the general rule leaves alone, because so little would remain: "eating", "living".
+_SHORT = frozenset(["eat", "pay", "buy", "fly", "try", "add", "ask", "act", "aim", "end", "fit", "own", "say", "see", "win", "run", "cut", "set", "sit", "let", "hit", "lay", "lie", "tie", "die", "owe"])
+_SHORT_E = frozenset("""live give take make have move lose dose rate bake care cure fire hire hide ride rise save size type vote wake name note
+race rule time date base bite come face hope like love mate mine use fine""".split())  # noqa: SIM905
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _WORD = re.compile(r"[^\W_]+(?:[.'’\-/&][^\W_]+)*")
 _SUFFIXES = ("ations", "ation", "ments", "ment", "ings", "ing", "edly", "ies", "ied", "als", "al", "ers", "er", "ed", "es", "ly", "s")
@@ -46,10 +50,17 @@ def stem(word: str) -> str:
     """Light English stemming: enough that 'approves', 'approved' and 'approval' meet."""
     if word in _IRREGULAR:
         return _IRREGULAR[word]
+    for ending in ("ing", "ed"):
+        if word.endswith(ending) and 2 < len(word) - len(ending) < 4:
+            base = word[:-len(ending)]
+            if base in _SHORT or f"{base}e" in _SHORT_E:
+                return base if base in _SHORT else f"{base}e"
     if len(word) == 4 and word.isalpha() and word.endswith("s") and word[-2] not in "sui":
         return word[:-1]
     if len(word) < 5 or not word.isascii() or not word.isalpha():
         return word
+    if re.search(r"ion(?:ed|ing|er|ers)$", word):
+        word = re.sub(r"(?:ed|ing|ers?)$", "", word)  # commissioned, mentioned
     if len(word) >= 8 and word.endswith(("ion", "ions")) and not word.endswith(("ation", "ations")):
         word = word.removesuffix("s")[:-3]
         return word.rstrip("e")
@@ -160,7 +171,7 @@ def _distance(a: str, b: str, most: int) -> int | None:
 # ── Sentences ───────────────────────────────────────────────────────────
 
 _ABBREVIATION = re.compile(
-    r"(?:^|[\s(])(?:e\.g|i\.e|vs|dr|mr|mrs|ms|prof|st|no|nos|fig|figs|eq|sec|approx|inc|ltd|al|vol|pp|ch|dept|est|cf|"
+    r"(?:^|[\s(])(?:e\.g|i\.e|vs|dr|mr|mrs|ms|prof|st|no|nos|fig|figs|eq|sec|approx|inc|ltd|al|vol|pp|ch|dept|est|cf|lit|ca|abbr|"
     r"jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec|u\.s|u\.k|[a-z])\.$", re.I)
 _END = re.compile(r"[.!?。！？]+[\"'”’)\]]*(?:\s+|(?<=[。！？]))")
 
@@ -172,6 +183,9 @@ def sentences(text: str) -> list[tuple[int, int]]:
         following = text[match.end():match.end() + 2].lstrip("\"'“‘([*_`")
         if following and (following[0].islower() or _ABBREVIATION.search(text[max(0, match.start() - 8):match.start() + 1])):
             continue
+        so_far = re.sub(r"\]\([^)\s]*\)", "]", text[start:match.start()])  # an address can hold a stray bracket
+        if so_far.count("(") > so_far.count(")") and following and -1 < text.find(")", match.end()) < match.end() + 300:
+            continue  # still inside brackets: "(… lit. 'Crown of the Palace') is"
         if text[start:match.end()].strip():
             spans.append((start, match.start() + len(match.group().rstrip())))
         start = match.end()
@@ -180,8 +194,16 @@ def sentences(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def bare(text: str) -> str:
+    """Without anything in brackets, even brackets inside brackets."""
+    for _ in range(3):
+        text = re.sub(r"\s*\([^()]*\)", "", text)
+    return text
+
+
 def plain(text: str) -> str:
     """Without link addresses and markdown marks: what a person would read."""
     text = re.sub(r"\]\((?:https?|mailto)[^)]*\)", "]", text)
+    text = re.sub(r"\s?\[\d{1,3}\](?!\()|(?<=[.,;\"”]):\s?\d{1,4}(?:[–-]\d{1,4})?(?=[\s.,;]|$)", "", text)  # footnote marks and page numbers
     text = re.sub(r"!?\[([^\]]*)\]", r"\1", text)
     return re.sub(r"\s+", " ", re.sub(r"\*\*|__|`", "", text)).strip()

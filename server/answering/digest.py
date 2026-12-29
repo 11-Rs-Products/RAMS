@@ -3,17 +3,20 @@ import math
 import re
 from collections import Counter
 
-from server.answering.compose import _DEFINES, _NOISE, Found, Reply, Unit, _shown, compose, units_of
+from server.answering.compose import Reply, _shown, compose
 from server.answering.index import Hit, Shelf, find
 from server.answering.language import plain, words
+from server.answering.matching import DEFINES, NOISE, Found
 from server.answering.question import Question
+from server.answering.simplify import shorten
+from server.answering.units import Unit, units_of
 
 
 def _reads_well(text: str) -> bool:
     """Not a form's dotted line, a code sample, a spaced-out title or a request for feedback."""
     letters = sum(char.isalpha() or char == " " for char in text)
     single = sum(len(word) == 1 for word in text.split())
-    return not (_NOISE.match(text) or letters < len(text) * 0.75 or single > len(text.split()) * 0.25 or re.search(r"…|\.{3,}|_{3,}|`", text)
+    return not (NOISE.match(text) or letters < len(text) * 0.75 or single > len(text.split()) * 0.25 or re.search(r"…|\.{3,}|_{3,}|`", text)
                 or re.search(r"cookies|help us improve|subscribe|your visit today|all rights reserved", text, re.I))
 
 
@@ -31,9 +34,10 @@ def _central(shelf: Shelf, rows: list[dict]) -> list[Found]:
     for place, (unit, row) in enumerate(pool):
         shared = sum(math.log(1 + counts[word]) for word in unit.words if counts[word] > 1 and counts[word] < many * 0.6 + 2)
         value = (shared + 1.5) / (len(unit.words) ** 0.6 + 2)
+        value *= 1.8 if place and unit.section != pool[place - 1][0].section else 1  # how a section opens says what it's about
         value *= 1.35 if place == 0 else 1.15 if place < 3 else 1
         value *= 1 + 0.25 * len(unit.words & title) / max(1, len(title))
-        value *= 1.12 if _DEFINES.search(unit.text) else 1
+        value *= 1.12 if DEFINES.search(unit.text) else 1
         value *= 1.7 if _INTRODUCES.match(unit.text) else 0.75 if re.match(r"(?:this|these|it|they|however|but|also|for example|if|note)\b", unit.text, re.I) else 1
         found.append(Found(unit, Hit(row, shelf.documents[row["document_id"]]), 0, 0, value))
     return sorted(found, key=lambda item: -item.score)
@@ -58,8 +62,29 @@ def _varied(ranked: list[Found], count: int, room: int) -> list[Found]:
     return sorted(picked, key=lambda item: (item.hit.document["ordinal"], item.hit.row["ordinal"], item.unit.start))
 
 
+def _lead(ranked: list[Found], shelf: Shelf) -> list[Found]:
+    """How a document that opens with an introduction begins: its first sentence, and the most telling one after it."""
+    start = [item for item in ranked if item.hit.row["id"] in shelf.introduction(item.hit.document["id"]) and not item.unit.above]
+    if not start:
+        return []
+    start.sort(key=lambda item: (item.hit.row["ordinal"], item.unit.start))
+    section = start[0].unit.section
+    lead = [item for item in start if item.unit.section == section]
+    title = frozenset(words(plain(lead[0].hit.document["title"])))
+    if not lead or (section and not frozenset(words(section)) & title and not re.search(r"abstract|overview|introduction|summary|about", section, re.I)):
+        return []
+    if len(lead) < 2:
+        return [lead[0], *[item for item in ranked if item is not lead[0]][:1]]
+    return [lead[0], max(lead[1:6], key=lambda item: item.score)]
+
+
+def _said(item: Found, limit: int) -> str:
+    return shorten(item.unit.text, limit=limit)
+
+
 def summarise(question: Question, shelves: list[Shelf], reply: Reply) -> bool:
-    subject = [term for term in question.terms if term.weight >= 0.5]
+    """Two short sentences on the whole, then a line for each main part."""
+    subject = [term for term in question.terms if term.weight >= 0.5 and not term.implied]
     if subject:  # "summarise the leave policy": only the parts about that
         hits = find(shelves, subject, limit=8)
         strongest = hits[0].score if hits else 0
@@ -67,50 +92,39 @@ def summarise(question: Question, shelves: list[Shelf], reply: Reply) -> bool:
         if not hits:
             return False
         shelf = next(shelf for shelf in shelves if hits[0].document["id"] in shelf.documents)
-        rows = [hit.row for hit in hits if hit.document["id"] in shelf.documents]
-        chosen = _varied(_central(shelf, rows), 6, 1100)
-        for item in chosen:
-            reply.add(f"- {_shown(item.unit.text)} {reply.cite(item.hit, item.unit.start, item.unit.end)}")
-        reply.text = reply.text.replace("\n\n- ", "\n- ")
+        chosen = _varied(_central(shelf, [hit.row for hit in hits if hit.document["id"] in shelf.documents]), 4, 1100)
+        reply.add("\n".join(f"- {_said(item, 20)} {reply.cite(item.hit, item.unit.start, item.unit.end)}" for item in chosen))
         return bool(chosen)
 
-    papers = [(shelf, key) for shelf in shelves for key in shelf.documents]
-    papers.sort(key=lambda pair: pair[0].documents[pair[1]]["ordinal"])
-    alone = len(papers) == 1
-    for shelf, key in papers[:7]:
-        rows = [row for row in shelf.rows if row["document_id"] == key]
-        if not rows:
-            continue
-        ranked = _central(shelf, rows)
-        if alone:
-            opening = _varied(ranked[:12], 2, 500)
-            if opening:
-                reply.add(" ".join(f"{_shown(item.unit.text)} {reply.cite(item.hit, item.unit.start, item.unit.end)}" for item in opening))
-            told = {id(item.unit) for item in opening}
-            lines, seen = [], set()
-            for item in ranked:
-                section = item.hit.row["heading"].split(" › ")[-1]
-                if section in seen or id(item.unit) in told or not section:
-                    continue
-                seen.add(section)
-                lines.append((item, section))
-                if len(lines) == 6:
-                    break
-            lines.sort(key=lambda pair: (pair[0].hit.row["ordinal"], pair[0].unit.start))
-            reply.add("\n".join(f"- **{_shown(plain(section))}**: {_shown(item.unit.text)} {reply.cite(item.hit, item.unit.start, item.unit.end)}"
-                                for item, section in lines))
-        elif key == papers[0][1]:  # the document they gave, then a line for each one it leads to
-            chosen = _varied(ranked[:12], 2, 520)
-            reply.add(" ".join(f"{_shown(item.unit.text)} {reply.cite(item.hit, item.unit.start, item.unit.end)}" for item in chosen))
-        else:
-            for item in _varied(ranked[:8], 1, 420):
-                reply.add(f"- **{_shown(shelf.documents[key]['title'])}**: {_shown(item.unit.text)} "
-                          f"{reply.cite(item.hit, item.unit.start, item.unit.end)}")
-    reply.text = re.sub(r"(?<=\])\n\n(?=- )", "\n", reply.text) if not alone else reply.text
-    if len(papers) > 7:
-        left = len(papers) - 7
-        reply.add(f"There {'is 1 more document' if left == 1 else f'are {left} more documents'}. Ask about any of them by name.")
-    return bool(reply.text)
+    papers = sorted(((shelf, key) for shelf in shelves for key in shelf.documents), key=lambda pair: pair[0].documents[pair[1]]["ordinal"])
+    shelf, first = papers[0]
+    rows = [row for row in shelf.rows if row["document_id"] == first]
+    if not rows:
+        return False
+    ranked = _central(shelf, rows)
+    opening = _lead(ranked, shelf) or _varied(ranked[:12], 2, 620)
+    if opening:
+        reply.add(" ".join(f"{_said(item, 24)} {reply.cite(item.hit, item.unit.start, item.unit.end)}" for item in opening))
+    lines: list[tuple[tuple, str]] = []
+    if len(papers) == 1:
+        told, seen = {id(item.unit) for item in opening}, set()
+        for item in ranked:
+            section = plain(item.unit.section or item.hit.row["heading"].split(" › ")[-1])
+            if section in seen or id(item.unit) in told or not section or section in shelf.documents[first]["title"]:
+                continue
+            seen.add(section)
+            lines.append(((item.hit.row["ordinal"], item.unit.start), f"- **{section}**: {_said(item, 16)} {reply.cite(item.hit, item.unit.start, item.unit.end)}"))
+            if len(lines) == 5:
+                break
+    else:
+        for place, (shelf, key) in enumerate(papers[1:6]):
+            central = _central(shelf, [row for row in shelf.rows if row["document_id"] == key])
+            if central:
+                item = _varied(central[:8], 1, 420) or central[:1]
+                name = re.split(r"\s[-|–]\s", plain(shelf.documents[key]["title"]))[0]
+                lines.append(((place, 0), f"- **{_shown(name)}**: {_said(item[0], 16)} {reply.cite(item[0].hit, item[0].unit.start, item[0].unit.end)}"))
+    reply.add("\n".join(line for _, line in sorted(lines)))
+    return bool(reply.parts)
 
 
 def introduce(shelf: Shelf) -> dict:
@@ -119,8 +133,9 @@ def introduce(shelf: Shelf) -> dict:
         return {"summary": "", "questions": []}
     first = min(shelf.documents, key=lambda key: shelf.documents[key]["ordinal"])
     rows = [row for row in shelf.rows if row["document_id"] == first][:14]
-    opening = _varied(_central(shelf, rows)[:10], 2, 420)
-    summary = " ".join(plain(item.unit.text) for item in opening)
+    central = _central(shelf, rows)
+    opening = _lead(central, shelf) or _varied(central[:10], 2, 420)
+    summary = " ".join(_said(item, 24) for item in opening)
     questions: list[str] = []
     for asked in _possible_questions(shelf):
         if len(questions) == 3:
@@ -128,7 +143,7 @@ def introduce(shelf: Shelf) -> dict:
         if asked.lower() in (other.lower() for other in questions):
             continue
         reply = compose(asked, [], [shelf])
-        if reply.found and reply.citations and len(reply.text) > 25:
+        if reply.found and reply.citations and len(" ".join(reply.parts)) > 25:
             questions.append(asked)
     return {"summary": summary[:600], "questions": questions}
 

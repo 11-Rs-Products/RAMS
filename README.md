@@ -44,7 +44,11 @@ Tests need no key and no network. To run them on Postgres, set
 | `server/answering/question.py` | Works out what is being asked, what the answer should look like, and what a follow-up carries over. |
 | `server/answering/language.py` | Word forms, sentences, misspellings, and `synonyms.txt`. |
 | `server/answering/index.py` | Finds the passages that cover the question's words and their synonyms. |
-| `server/answering/compose.py` | Picks the sentence, list or table cell that answers it, and writes the reply around it. |
+| `server/answering/grammar.py` | Takes a question apart (who, did, what) and turns it round into a statement. |
+| `server/answering/units.py` | Splits a passage into sentences, list entries and table rows. |
+| `server/answering/matching.py` | Scores each one: is it about the thing asked, and does it hold the kind of answer wanted? |
+| `server/answering/simplify.py` | Shortens a sentence without changing what it says, and pulls out definitions. |
+| `server/answering/compose.py` | Writes one short answer. Everything after `<!--more-->` is shown only on request. |
 | `server/answering/digest.py` | Summaries, and the questions suggested for a new source. |
 | `server/answering/agent.py`, `models.py` | The optional route through an outside language model. Off by default. |
 

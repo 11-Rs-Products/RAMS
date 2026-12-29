@@ -58,6 +58,8 @@ _RUN_UP = re.compile(
 def tidied(text: str) -> str:
     """A question as it would be typed. Spoken ones come with hesitations and a run-up: "um so can you tell me how…"."""
     text = _HESITATION.sub("", text).strip()
+    text = re.sub(r"\b(?:ww|world war )(?:2|ii|two)\b|\b(?:2nd|second) world war\b", "World War II", text, flags=re.I)
+    text = re.sub(r"\b(?:ww|world war )(?:1|i|one)\b|\b(?:1st|first) world war\b", "World War I", text, flags=re.I)
     # "My boss says they count, so do bank holidays…": the question starts after "so".
     lead_in = re.match(rf".{{15,}}?\bso (?=(?:{_ASKS})\b)", text, re.I)
     text = text[lead_in.end():] if lead_in else text
@@ -129,13 +131,17 @@ def _read(text: str, before: Question | None, same_breath: bool) -> Question:
         terms = [term for term in terms if not re.fullmatch(rf"{_HIGH}|{_LOW}|expensive", term.word)]
     content = [term for term in terms if term.weight == 1]
     opener = re.match(r"\s*(and|or|but|what about|how about|also|then|ok(?:ay)?|so)\b", text, re.I)
-    pointing = re.search(r"\b(it|its|they|them|their|that|this|those|these|he|she|him|her|his|one|there|same)\b", low)
+    pointing = re.search(r"\b(it|its|they|them|their|that|this|those|these|he|she|him|her|his|ones?|there|same)\b", low)
     follows = before is not None and (not content or bool(opener) or (bool(pointing) and len(content) <= 4) or (
         same_breath and len(content) <= 2))
     # "How much is a child passport?" is answered by "It costs £66.50": a word the answer is likely to use.
     for want, cue in (("money", "cost"), ("date", "date"), ("place", "location")):
         if want == (wants or ("",))[0] and not any(cue in term.forms for term in terms):
             terms.append(Term(cue, 0.4, {cue: 1.0, **{next(iter(other)): SYNONYM for other in synonyms(cue) if len(other) == 1}}, implied=True))
+    if kind == "fact" and not wants and re.match(r"\s*(?:do|does|did|can|could|is|are|was|were|has|have|will|should)\b", low):
+        for term in terms:  # "do lions live in groups?" is about groups, more than about living
+            if term.weight == 1 and re.fullmatch(r"live|have|get|go|come|work|stay|exist|like|want|need", term.word) and len(content) > 2:
+                term.weight = 0.4
     if follows:
         have = {form for term in terms for form in term.forms}
         replaced = bool(opener) and any(term.name for term in content)  # "and in Oslo?" takes the place of Lisbon
@@ -161,44 +167,56 @@ def _shape(low: str) -> tuple[str, tuple[str, ...], str]:
         return re.search(rf"\b(?:{pattern})\b", low) is not None
 
     if has(r"summar(?:y|ise|ize|ies|ised|ized)|overview|tl ?;?dr|gist|key (?:points|takeaways|ideas)|main (?:points|ideas|takeaways)|"
-           r"in short|in brief|(?:document|page|paper|file|this|it|article|pdf|book|link|site|website) (?:is )?(?:all )?(?:about|say|cover|talk about|contain)") and not has(r"how|when|who"):
+           r"in short|in brief|(?:document|page|paper|file|this|it|article|pdf|book|link|site|website) (?:is )?(?:all )?(?:about|say|cover|talk about|contain)") and not has(r"how|when|who|say about \w+|cover about \w+"):
         return "summary", (), ""
-    if has(r"compare|comparison|differences? between|differs?|versus|vs"):
+    if has(r"compare|comparison|differences? between|differs?|versus|vs") and not has(r"how (?:do|can|should|to|would) (?:\w+ )?compare"):
         return "compare", (), ""
     if has(r"e-?mail|phone|telephone|contact|website|url|web address|helpline|link to|link for"):
         return "fact", ("contact",), ""
     if has(r"how many"):
         counted = re.search(r"how many (?:\w+ )??(\w+)", low)
-        following = re.search(r"how many ([\w-]+)", low)
+        following = re.search(r"how many (?:[\w-]+ ){0,2}?([\w-]+s)\b", low) or re.search(r"how many ([\w-]+)", low)
         noun = (following or counted).group(1) if following or counted else ""
         spans = r"minutes|hours|days|weeks|months|years|terms|semesters"
         return "fact", ("duration", "number") if re.fullmatch(spans, noun) else ("number",), noun
+    if has(r"how much .*weighs?|(?:what|how much) (?:is|are|was|were) .*\bweights?"):
+        return "fact", ("measure", "number"), ""
+    if has(r"what(?:'s| is| was) (?:the |its |their )?(?:total |current |estimated )?population"):
+        return "fact", ("number",), ""
     if has(r"how much"):
         noun = re.search(r"how much (?!(?:is|are|was|were|do|does|did|will|would|can|could|should|to|for|money|it|has|have|if)\b)([\w-]+)", low)
         if noun and not re.fullmatch(_MONEY, noun.group(1)):
-            return "fact", ("duration", "number"), noun.group(1)
+            return "fact", ("duration", "measure", "number"), noun.group(1)
         return "fact", ("money", "percent"), ""
     if has(r"how often|how frequently|how regularly|frequency"):
         return "fact", ("frequency", "duration"), ""
     if has(r"how long|how soon|how quickly|duration|how late"):
         return "fact", ("duration", "number"), ""
-    if has(r"how (?:far|high|tall|deep|wide|big|large|heavy|fast|hot|cold)"):
+    if has(r"how (?:far|high|tall|deep|wide|heavy|fast)"):
+        return "fact", ("measure",), ""
+    if has(r"how (?:big|large|hot|cold)"):
         return "fact", ("measure", "number"), ""
     if has(r"how old|what age|which age|age limit"):
         return "fact", ("age", "number"), ""
     if has(r"how (?:efficient|accurate|strong|likely|common|effective)"):
-        return "fact", ("percent", "number"), ""
+        return "fact", ("percent",), ""
+    if has(r"what(?:'s| is| was| are) the (?:\w+ )?(?:mass|weight|height|length|width|depth|size|speed|distance|area|temperature|altitude|elevation)"):
+        return "fact", ("measure", "number"), ""
     if has(r"what percentage|what percent|what proportion|what share"):
         return "fact", ("percent",), ""
     if has(r"time limit|time frame|timeframe|deadline"):
         return "fact", ("duration", "date"), ""
     if has(r"when|what date|which date|what day|which day|what year|which year|what time|which month|what month"):
-        return "fact", ("date", "duration", "condition"), ""
+        if has(r"when (?:do|should|can|must|will|would|may) (?:i|we|you|they|one|people|students?)"):
+            return "fact", ("condition", "date"), ""  # a rule, not a day in the calendar
+        return "fact", ("date", "condition"), ""
+    if has(r"who (?:has to|have to|needs? to|must|should|pays?|is (?:eligible|entitled|allowed|exempt)|qualifies)"):
+        return "fact", ("condition", "person"), ""
     if has(r"who|whom|whose"):
         return ("list" if has(r"who all|who are") else "fact"), ("person",), ""
     if has(r"(?:what|which) (?:\w+ )?reasons"):
         return "list", (), ""
-    if has(r"(?:is|are|was) .*(?:called|named)|name of|names of|what name|whose name"):
+    if has(r"(?:is|are|was) .*(?:called|named)|(?:the|their|its) names? (?:of|for)|what name|whose name"):
         return "fact", ("name",), ""
     if has(r"why|reasons? (?:for|why)|what causes?|what caused|how come"):
         return "why", ("reason",), ""
@@ -208,7 +226,11 @@ def _shape(low: str) -> tuple[str, tuple[str, ...], str]:
         return "fact", ("number",), ""
     if has(r"where"):
         return "fact", ("place",), ""
-    plural = re.search(r"\b(?:what|which)(?: (?:are|were))?(?: (?:the|all|some|main|different|various|its|their|my|key))* (?:\w+ )??(\w+s)\b", low)
+    plural = re.search(r"\b(?:what|which)(?! (?:do|does|did|can|could|should|will|would|has|have|is|was|if)\b)(?: (?:are|were))?(?: (?:the|all|some|main|different|various|its|their|my|key))* (?:\w+ )??(\w+s)\b", low)
+    if has(r"what(?:'s| is| are| does| do) (?:\w+ ){0,3}(?:included?|includes|contain)"):
+        return "list", (), ""
+    if (short := re.match(r" (?:the )?(?:main |different |various )?(types|kinds|sorts|symptoms|causes|benefits|advantages|disadvantages|examples|features|uses|stages|rules|requirements) of ", low)):
+        return "list", (), short.group(1)
     if has(r"list|types? of|kinds? of|examples? of|what all") or has(
             r"what (?:do|should|must|will|would) (?:i|we|you|they|one|students?|people)(?: \w+)? (?:need|bring|submit|provide|do|have)") or (
             plural and not re.fullmatch(r"(?:happens|does|\w*ings?|needs|means|gets|takes|is|was|does|has|this|\w*ss|\w*us|\w*is|address|status|process|basis|bus)", plural.group(1))):
@@ -291,5 +313,9 @@ def _sides(text: str) -> list[str]:
                     r"\bhow (?:does|do|is|are)\s+(.+?)\s+(?:differ(?:ent)?)\s+(?:from|to)\s+(.+)$"):
         match = re.search(pattern, text, re.I)
         if match:
-            return [re.sub(r"^(?:the|a|an)\s+", "", side.strip(), flags=re.I) for side in match.groups()]
+            first, second = (re.sub(r"^(?:the|a|an)\s+", "", side.strip(), flags=re.I) for side in match.groups())
+            shared = second.split()[1:]
+            if len(first.split()) == 1 and shared and first.islower() and shared[-1].lower() not in first.lower():
+                first = " ".join([first, *shared])  # "supervised and unsupervised learning"
+            return [first, second]
     return []

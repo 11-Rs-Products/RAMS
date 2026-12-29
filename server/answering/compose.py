@@ -1,423 +1,43 @@
-"""Answers from the documents' own words, with nothing but this code: no language model, no outside service.
+"""Writes the answer: short, in one piece, and shaped like a reply to the question.
 
-1. `question` works out what is being asked and what the answer should look like.
-2. `index.find` brings back the passages that cover its words, synonyms included.
-3. Each passage is taken apart into sentences, list items and table rows, and every one is scored: how much of the
-   question it covers (itself, or through its heading, table column or lead-in) and whether it holds the kind of thing
-   asked for, such as an amount or a date.
-4. The best is shown as it was written, with the key words in bold and what belongs with it: the rest of the list,
-   the condition in the next sentence, the matching cell of the table.
+There is no language model here, only this code. `matching` finds the sentence, list or table cell that answers the
+question. What comes out is then one of these, simplest first:
 
-When too little of the question is covered it says so, instead of offering the nearest unrelated sentence.
+- the question turned into a statement around the answer: "You can borrow a camera for up to 14 days."
+- what something is, without its family tree: "A lion is a large cat."
+- the document's own sentence, with brackets, asides and extra facts cut away
+- the entries of a list or the row of a table
+
+Everything else that bears on the question goes under "more", which people see only if they ask for it.
 """
 import re
-from collections.abc import Iterator
 from dataclasses import dataclass, field
-from itertools import pairwise
 
+from server.answering.grammar import Asked, is_plural, sentence, state
 from server.answering.index import Hit, Shelf, find, prepare, rarities, rarity
-from server.answering.language import STOP, plain, sentences, synonyms, words
+from server.answering.language import bare, plain, stem, words
+from server.answering.matching import NOISE, SHAPES, STRICT, SURE, Found, Topic, _caption, _DIVIDED, _FAMED, _KINDS, agent_of, answer_span, candidates, counted, look, subject_of, turned_away
 from server.answering.question import _HIGH, _LOW, Question, Term, main_clause, read_question, tidied
-from server.reading.chunk import blocks
+from server.answering.simplify import definition, shorten
+from server.answering.units import Unit, units_of
 
-_STRICT = (("money",), ("percent",), ("contact",), ("number",), ("measure",))  # kinds of answer that are easy to recognise
-SURE = 0.62  # share of the question that must be covered to answer it
-CLOSE = 0.42  # enough to be worth showing as "the closest thing"
-LONGEST_LIST = 14
+MORE = "\n\n<!--more-->\n\n"  # what follows is shown only on request
+LONGEST_LIST = 8
 _COUNTS = dict(enumerate(["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"], 2))
 
 
-# ── Taking passages apart ───────────────────────────────────────────────
-
-@dataclass(slots=True)
-class Unit:
-    """A sentence, list item, line or table row: the smallest thing that can be an answer."""
-    kind: str  # sentence | item | line | row | code
-    start: int  # within the passage
-    end: int
-    text: str  # as shown: markdown links kept, bullets and marks removed
-    words: frozenset[str]
-    order: tuple[str, ...]
-    block: int  # units of one paragraph, list or table share this
-    heading: frozenset[str] = frozenset()  # the nearest heading
-    above: frozenset[str] = frozenset()  # the headings over that one
-    lead: str = ""  # the line that introduces it: "You will need:"
-    lead_words: frozenset[str] = frozenset()
-    lead_start: int = -1
-    cells: list[str] = field(default_factory=list)
-    header: list[str] = field(default_factory=list)
-    is_question: bool = False
-    numbered: bool = False
-
-
-@dataclass(slots=True)
-class Found:
-    unit: Unit
-    hit: Hit
-    own: float  # share of the question covered by the unit's own words
-    covered: float  # the same, counting its heading, lead-in and column names
-    score: float
-    span: tuple[int, int] | None = None  # the words that answer the question, within `unit.text`
-    fits: bool = False  # holds the kind of thing asked for
-    asked: bool = False  # sits under this same question in the document
-
-
-_ITEM = re.compile(r"^(\s*)([-*+•▪●◦‣–]|\(?(?:\d{1,2}|[a-zA-Z]|[ivx]{1,4})[.)])\s+")
-_RULE_ROW = re.compile(r"^\|[\s|:-]+\|?$")
-
-
-def units_of(shelf: Shelf, row: dict) -> list[Unit]:
-    if row["id"] not in shelf.units:
-        shelf.units[row["id"]] = list(_take_apart(row))
-    return shelf.units[row["id"]]
-
-
-def _cells(line: str) -> list[str]:
-    return [cell.replace("\\|", "|").strip() for cell in re.split(r"(?<!\\)\|", line.strip().removeprefix("|").removesuffix("|"))]
-
-
-def _take_apart(row: dict) -> Iterator[Unit]:
-    text = row["text"]
-    titles = [part for part in row["heading"].split(" › ") if part]
-    begins_with_heading = True
-    stack: list[tuple[int, str]] = [(0, title) for title in titles[:-1]] + ([(1, titles[-1])] if titles else [])
-    lead, lead_start, number = "", -1, 0
-    said_before = ""  # the sentence just before the lead-in, which often says what the list is about
-
-    def make(kind: str, start: int, end: int, shown: str, **extra) -> Unit:
-        order = tuple(words(plain(shown)))
-        return Unit(kind, start, end, shown, frozenset(order), order, number,
-                    frozenset(words(plain(stack[-1][1]))) if stack else frozenset(),
-                    frozenset(word for _, title in stack[:-1] for word in words(plain(title))),
-                    lead, frozenset(words(plain(f"{said_before} {lead}"))), lead_start, **extra)
-
-    for block in blocks(text):
-        body = text[block.start:block.end]
-        number += 1
-        if block.kind == "heading":
-            title = body.lstrip("#").strip()
-            if begins_with_heading and titles and plain(title) in (titles[-1], *titles):
-                if plain(title) == titles[-1]:
-                    stack = [(0, name) for name in titles[:-1]] + [(block.level, title)]
-            else:
-                if not begins_with_heading or not stack or stack[-1][0] == 1:
-                    stack = [item for item in stack if item[0] == 0] + [item for item in stack if 1 < item[0] < block.level]
-                stack.append((block.level, title))
-            lead, said_before = title if title.endswith("?") else "", ""
-            lead_start = block.start if lead else -1
-            continue
-        begins_with_heading = False
-        if block.kind == "table":
-            yield from _table_rows(row, block, body, make)
-            lead = ""
-            continue
-        if block.kind == "code":
-            yield make("code", block.start, block.end, body)
-            continue
-        position, listed, block_lead = block.start, False, lead
-        for line, start in _lines(body):
-            start += block.start
-            item = _ITEM.match(line)
-            if item:
-                listed = True
-                shown = line[item.end():].strip()
-                yield make("item", start, start + len(line.rstrip()), shown, numbered=item.group(2)[0].isdigit())
-                continue
-            spans = sentences(line)
-            for place, (a, b) in enumerate(spans):
-                said = line[a:b].strip()
-                kind = "line" if len(spans) == 1 and "\n" in body and len(said) < 120 and said[-1] not in ".!?" else "sentence"
-                question = said.endswith("?")
-                yield make(kind, start + a, start + b, said, is_question=question)
-                if said.endswith(":") or question:
-                    lead, lead_start = said, start + a
-                    said_before = line[spans[place - 1][0]:spans[place - 1][1]] if place and not question else ""
-            position = start + len(line)
-        last = body.rstrip().split("\n")[-1]
-        if listed or (block_lead and lead == block_lead and not block_lead.endswith("?")):
-            lead, lead_start = "", -1  # it has introduced what it was there to introduce
-        if not listed and not lead and len(last) < 400:
-            ends = sentences(last)
-            if ends:  # an ordinary sentence can introduce the list or table after it too
-                lead, said_before = last[ends[-1][0]:ends[-1][1]].strip(), ""
-                lead_start = position - len(last) + ends[-1][0]
-
-
-def _lines(body: str) -> Iterator[tuple[str, int]]:
-    """Lines of a paragraph, with sentences that were wrapped across lines joined up again."""
-    held, begin, position = "", 0, 0
-    for line in body.split("\n"):
-        wrapped = held and not _ITEM.match(line) and (
-            line[:1].islower() or (len(held.split("\n")[-1]) > 60 and held.rstrip()[-1:] not in ".!?:;|"))
-        if wrapped:
-            held += " " + line  # one character for the line break, so offsets stay right
-        else:
-            if held.strip():
-                yield held, begin
-            held, begin = line, position
-        position += len(line) + 1
-    if held.strip():
-        yield held, begin
-
-
-def _table_rows(row: dict, block, body: str, make) -> Iterator[Unit]:
-    lines, position = [], block.start
-    for line in body.split("\n"):
-        lines.append((line, position))
-        position += len(line) + 1
-    header: list[str] = []
-    if len(lines) > 1 and _RULE_ROW.match(lines[1][0].strip()):
-        header = _cells(lines[0][0])
-        lines = lines[2:]
-    elif row["prefix"]:
-        header = _cells(row["prefix"].split("\n")[0])
-    header = header if any(header[1:]) else []  # one title across the whole table names no columns
-    for line, start in lines:
-        cells = _cells(line)
-        if any(cells) and not _RULE_ROW.match(line.strip()):
-            yield make("row", start, start + len(line.rstrip()), line.strip(), cells=cells, header=header)
-
-
-# ── What an answer looks like ───────────────────────────────────────────
-
-_NUMBER_WORDS = "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|hundred|thousand|half|several"
-_AMOUNT = rf"(?:\d[\d,.]*\d|\d|{_NUMBER_WORDS})"
-_COUNT = r"(?:\d[\d,.]*\d|\d|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
-_RANGE = rf"{_AMOUNT}(?:\s?(?:-|–|to|or)\s?{_AMOUNT})?"
-_SPAN = r"(?:second|minute|hour|day|week|fortnight|month|year|term|semester|quarter|decade|century|sec|min|hr|yr)s?"
-_MONTHS = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-_SHAPES = {
-    "money": rf"(?:[$€£₹¥]|\b(?:rs\.?|inr|usd|eur|gbp|aud|cad)\s?)\s?\d[\d,.]*\d?(?:\s?(?:million|billion|crore|lakh|k|m|bn)\b)?"
-             rf"(?:\s?[-–]\s?[$€£₹¥]?\s?\d[\d,.]*\d)?"
-             rf"|\b{_AMOUNT}\s?(?:million |billion |crore |lakh )?(?:euros?|dollars?|pounds?|rupees?|yen|cents?|pence|usd|eur|gbp|inr|crores?|lakhs?)\b"
-             r"|(?<!-)\bfree(?: of charge)?\b(?!-)|\bhalf (?:the|of the)? ?\w+",
-    "age": r"\b(?:aged?|ages|over|under|at least|age of|turn(?:ing)?|between)\s(?:the age of\s)?\d{1,3}\b(?:\s?(?:-|–|to|and|or)\s?(?:\d{1,3}|over|older|under))?|"
-           r"\b\d{1,3}\s(?:years? old|years? of age|or over|or older|and over|or under)\b",
-    "percent": r"\b\d[\d.,]*(?:\s?[-–]\s?\d[\d.]*)?\s?(?:%|per ?cent\b|percentage points)",
-    "duration": rf"\b{_RANGE}\s?[-]?\s?(?:(?:working|business|calendar|full|consecutive)\s)?{_SPAN}\b(?:/\w+){{0,2}}",
-    "frequency": rf"\b(?:every|each)\s(?:{_AMOUNT}\s|other\s|single\s)?\w+|\b(?:once|twice|{_AMOUNT} times)\s(?:a|an|per|every|each)\s\w+"
-                 r"|\b(?:hourly|daily|weekly|monthly|quarterly|yearly|annually)\b",
-    "date": rf"\b{_RANGE}\s(?:(?:working|calendar)\s)?{_SPAN}\s(?:before|after|prior to|from|of)\b|\b\d{{1,2}}(?:st|nd|rd|th)?\s(?:of\s)?{_MONTHS}\b(?:,?\s\d{{4}})?(?:,?\s(?:at\s)?\d{{1,2}}:\d\d(?::\d\d)?(?:\s\w{{2,4}}\b)?)?"
-            rf"|\b{_MONTHS}\s\d{{1,2}}(?:st|nd|rd|th)?\b(?:,?\s\d{{4}})?|\b{_MONTHS}\s\d{{4}}\b|\b(?:each|every|in|by|until|before|since|from)\s{_MONTHS}\b"
-            r"|\b\d{4}-\d\d-\d\d\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b(?:mon|tues|wednes|thurs|fri|satur|sun)days?\b"
-            r"|\b\d{1,2}(?:[:.]\d\d)?\s?(?:am|pm|a\.m\.|p\.m\.)|\b\d{1,2}:\d\d\b|\b(?:in|since|by|until|from|during|around)\s(?:1[5-9]|20)\d\d\b|\b(?:1[5-9]|20)\d\d\b",
-    "condition": r"\b(?:when|if|unless|whenever|as soon as|for any|(?:more|less|fewer) than \d|(?:over|within|after|before|until|under|at least) \d)[^,.;]{2,60}",
-    "reason": r"\b(?:because|since|due to|owing to|so that|as a result|caused by|in order to|therefore|to avoid|to ensure|to prevent|led to|resulted in|which means)\b",
-    "contact": r"[\w.+-]+@[\w-]+\.[\w.-]+\w|https?://[^\s)\]]+|(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)",
-    "number": rf"(?:[≤≥<>~≈]\s?)?\b{_COUNT}(?:\s?(?:-|–|to|or)\s?{_COUNT})?(?:\s?(?:°\s?[CF]?|%|[kKMGcmµn]?(?:g|m|W|Hz|B|J|V|L|bit|b)\b|kg|km|mm|cm|nm|feet|ft|miles?|metres?|meters?|lakh|crore|million|billion))?",
-    "measure": r"(?:[≤≥<>~≈]\s?)?\b\d[\d,.]*(?:\s?(?:-|–|to|by|×|x)\s?\d[\d,.]*)*\s?(?:°\s?[CF]?|K\b|(?:sq\.? )?(?:kilo|centi|milli|nano)?(?:met(?:re|er)s?|gram(?:me)?s?)|"
-               r"[kcmnµ]?m[²³23]?\b|k?g\b|tonnes?|tons?|lbs?\b|pounds|ounces|oz\b|feet|foot|ft\b|inch(?:es)?|in\b|miles?|mi\b|yards?|acres?|hectares?|"
-               r"km/h|mph|m/s|knots?|[kKMGT]?(?:bytes?|bits?|B)\b|[kMG]?W\b|light.years?)",
-    "place": r"\b(?:in|at|from|near|inside|within|on|to)\s(?:the\s)?(?:[A-Z][\w.-]+(?:\s(?:of\s|and\s|the\s)?[A-Z][\w.-]+)*|\w+(?:\s\w+)?)",
-}
-_SHAPES = {name: re.compile(pattern, 0 if name in ("place", "number", "measure") else re.I) for name, pattern in _SHAPES.items()}
-_NAME = re.compile(r"\b(?:Dr|Mr|Mrs|Ms|Prof)\.?\s[A-Z][\w'’-]+(?:\s[A-Z][\w'’-]+)*"
-                   r"|(?<![.!?]\s)(?<!^)\b[A-Z][\w'’.-]*(?:\s(?:of|the|de|van|von|bin|al|da)(?=\s[A-Z])|\s[A-Z][\w'’.-]*)+"
-                   r"|^[A-Z][\w'’-]+(?:\s[A-Z][\w'’-]+)+|\b[A-Z]{3,}\b")
-_ROLE = re.compile(r"\b(?:by|from|to|with|contact|ask|the|your|a|an)\s((?:[a-z-]+\s){0,2}(?:head|manager|director|officer|supervisor|department|office|team|committee|"
-                   r"board|coordinator|administrator|secretary|president|minister|doctor|nurse|employer|teacher|dean|principal|chair|registrar|council|authority|agency)"
-                   r"(?:\s(?:of|for)\s(?:the\s)?\w+(?:\s\w+)?)?)\b")
-
-
-def _answer_span(unit: Unit, question: Question, text: str) -> tuple[int, int, str] | None:
-    """Where in `text` the thing asked for is: the amount, the date, the name."""
-    asked = {word for term in question.terms for word in term.forms if term.forms[word] == 1}
-    anchors = [match.start() for match in re.finditer(r"[^\W_]+(?:[.'’-][^\W_]+)*", text) if set(words(match.group())) & asked]
-    links = [match.span() for match in re.finditer(r"\]\([^)]*\)", text)]
-
-    def nearest(found: list[tuple[int, int]]) -> tuple[int, int] | None:
-        found = [(a, b) for a, b in found if b > a and not any(x < b and a < y for x, y in links)]
-        # Something already in the question isn't its answer: "what if I miss two check-ins?"
-        fresh = [(a, b) for a, b in found if not set(words(text[a:b])) or not set(words(text[a:b])) <= asked]
-        if not fresh:
-            return None
-        return min(fresh, key=lambda span: (min((abs(anchor - span[0]) for anchor in anchors), default=0), span[0]))
-
-    for want in question.wants:
-        if want in ("person", "name"):
-            names = [match.span() for match in _NAME.finditer(text)]
-            roles = [match.span(1) for match in _ROLE.finditer(text)]
-            span = nearest(names) or (nearest(roles) if want == "person" else None)
-        elif want == "number" and question.unit:
-            near = [match.span() for match in _SHAPES["number"].finditer(text)
-                    if _counted(question.unit) & set(words(" ".join(text[match.end():].split()[:3]) + " " + " ".join(text[:match.start()].split()[-2:])))]
-            span = nearest(near)
-            if span:  # "142 credits" rather than a bare 142
-                noun = re.match(r"\s(?:[\w-]+\s){0,2}?([\w-]+)", text[span[1]:])
-                if noun and set(words(noun.group(1))) & _counted(question.unit):
-                    span = (span[0], span[1] + noun.end())
-            span = span or nearest([match.span() for match in _SHAPES["number"].finditer(text)])
-        elif want == "duration" and question.unit and question.unit not in ("leave", "time"):
-            span = nearest([match.span() for match in _SHAPES["duration"].finditer(text)
-                            if _counted(question.unit) & set(words(re.sub(r"(?<=\d)(?=[a-z])", " ", match.group())))])
-        else:
-            span = nearest([match.span() for match in _SHAPES[want].finditer(text)])
-            noun = re.match(r"\s([a-z]{3,})\b", text[span[1]:]) if span and want == "number" else None
-            if noun and noun.group(1) not in STOP:
-                span = (span[0], span[1] + noun.end())  # "79 characters"
-        if span:
-            return *span, want
-    return None
-
-
-def _counted(noun: str) -> set[str]:
-    """What is being counted, with its other names: hours, hrs."""
-    forms = words(noun)[:1]
-    return {*forms, *(word for form in forms for other in synonyms(form) if len(other) == 1 for word in other)}
-
-
-# ── Scoring ─────────────────────────────────────────────────────────────
-
-_REFERS = re.compile(r"(?:it|they|this|these|that|those|he|she)\b", re.I)
-
-
-def _opening(text: str) -> str:
-    """Which question word something is asked with."""
-    found = re.search(r"\b(who|what|when|where|why|how|which|can|do|does|is|are|will|should)\b", text.lower())
-    return found.group(1) if found else ""
-
-
-_DEFINES = re.compile(r"\b(?:is|are|was|were|means?|refers? to|describes?|stands? for|is called|known as|is defined as|consists? of|happens when)\b")
-_NOISE = re.compile(r"^(?:click here|read more|learn more|view|download|see details|back to|refer\b|skip|share|print|contents?$|links on this page)", re.I)
-
-
-def _candidates(question: Question, shelves: list[Shelf], hits: list[Hit]) -> list[Found]:
-    weights = [term.weight * value for term, value in zip(question.terms, rarities(shelves, question.terms), strict=True)]
-    whole = sum(weights) or 1
-    home = {key: shelf for shelf in shelves for key in shelf.documents}
-    strongest = max((hit.score for hit in hits), default=1) or 1
-    subject = [term for term in question.terms if term.weight >= 0.5 and not term.implied]
-    key_words = [term for term in question.terms if term.key]
-    found: list[Found] = []
-    for hit in hits:
-        shelf = home[hit.document["id"]]
-        title = frozenset(words(plain(hit.document["title"])))
-        about = sum(term.credit(title) for term in subject) / len(subject) if subject else 0  # a whole document on the subject
-        entries = shelf.headings(hit.document["id"])
-        before: Unit | None = None
-        since_question = since_heading = 9
-        section = None
-        for unit in units_of(shelf, hit.row):
-            since_question = 0 if unit.is_question else since_question + 1
-            since_heading = 1 if unit.heading != section else since_heading + 1
-            section = unit.heading
-            if unit.is_question or not unit.words:
-                before = unit
-                continue
-            if not re.search(r"[^\W\d_]", unit.text) or (len(unit.order) < 9 and unit.kind != "row" and unit.words in entries):
-                continue  # "1." on a line of its own, or a line in a table of contents
-            own = covered = asked_here = 0.0
-            header = frozenset(words(" ".join(plain(name) for name in unit.header)))
-            refers = _REFERS.match(unit.text)  # "It costs £66.50": the sentence before says what "it" is
-            for term, weight in zip(question.terms, weights, strict=True):
-                here = max(term.credit(unit.words), 0.9 * term.credit(header))
-                asked_here += weight * term.credit(unit.lead_words) if unit.lead.endswith("?") else 0
-                around = max(0.85 * term.credit(unit.lead_words), 0.8 * term.credit(unit.heading), 0.6 * term.credit(unit.above),
-                             0.6 * term.credit(title),
-                             (0.9 if refers else 0.55) * term.credit(before.words) if before is not None and before.block == unit.block else 0)
-                own += weight * here
-                covered += weight * max(here, around)
-            opens = since_heading < 3 and sum(term.credit(unit.heading) for term in subject) >= 0.8 * len(subject)
-            under = unit.lead_words if unit.lead.endswith("?") else unit.heading
-            if under and asked_here / whole >= 0.45 and all(any(term.credit(frozenset((word,))) > 0.7 for term in question.terms) for word in under):
-                asked_here = max(asked_here, 0.8 * whole)  # "What should I pack?" for "What should I pack for a trip?"
-                covered = max(covered, asked_here)
-            same = _opening(unit.lead) == _opening(question.text)  # "Who is it for?" doesn't answer "What is it?"
-            own, covered = max(own, 0.9 * asked_here if same else 0) / whole, covered / whole
-            if opens:  # the heading is the question, and this is how its section begins
-                own = max(own, 0.85 * covered)
-            if covered < 0.2 or (own == 0 and covered < 0.5):
-                before = unit
-                continue
-            score = 0.72 * covered + 0.28 * own + 0.06 * hit.score / strongest
-            fit = None
-            introduces = unit.text.rstrip().endswith(":") and question.wants[:1] in (("person",), ("place",), ("reason",), ("name",))
-            if introduces:
-                score += 0.28  # "from the following professionals:"
-            elif question.wants and unit.kind != "row":
-                fit = _answer_span(unit, question, unit.text)
-                if question.wants[0] in ("person", "name", "place", "reason"):  # these are harder to recognise, so count for less
-                    score += 0.1 if fit else -0.02
-                else:
-                    place = question.wants.index(fit[2]) if fit else 0
-                    score += (0.0 if place and fit[2] == "number" else (0.2, 0.12, 0.0)[place]) if fit else -0.2
-            elif question.wants:
-                fit = _answer_span(unit, question, " | ".join(unit.cells[1:]) or unit.text)
-                score += 0.17 if fit else -0.12
-            if opens:
-                score += 0.18 - 0.06 * since_heading
-            score += 0.07 * about + (0.05 if hit.document["ordinal"] == 0 else 0)  # the document they gave, over ones it links to
-            if unit.kind == "row" and not header and len(unit.cells) > 1:
-                key = frozenset(words(plain(unit.cells[0])))
-                if key and all(any(term.credit(frozenset((word,))) >= 0.7 for term in question.terms) for word in key):
-                    score += 0.4 if question.kind not in ("how", "why") else 0  # a fact box, and the question names this very fact
-                    covered = max(covered, SURE)
-            if unit.kind == "row" and header and any(term.weight == 1 and term.credit(frozenset(words(plain(unit.cells[0])))) > 0.7 for term in question.terms):
-                score += 0.07  # this row is about the thing asked for
-            if asked_here / whole > 0.7:  # the document asks the same question, and this is what it says next
-                score += max(0.08, 0.4 - 0.05 * since_question) * (1 if same else 0.35)
-            score += _style(unit, question, subject) + (0.1 if key_words and all(term.credit(unit.words) for term in key_words) else 0)
-            found.append(Found(unit, hit, own, covered, score, (fit[0], fit[1]) if fit and unit.kind != "row" else None,
-                               bool(fit), asked_here / whole > 0.7 and same))
-            before = unit
-    found.sort(key=lambda item: (-item.score, item.hit.document["ordinal"], item.hit.row["ordinal"], item.unit.start))
-    return found
-
-
-def _style(unit: Unit, question: Question, subject: list[Term]) -> float:
-    """Small nudges for how a unit is written."""
-    count, value = len(unit.order), 0.0
-    if unit.kind == "row":
-        return 0.05
-    if unit.kind == "code":
-        return -0.25
-    if count > 22:
-        value -= min(0.14, (count - 22) * 0.005)
-    if len(unit.text) > 12 and sum(map(str.isupper, unit.text)) > 0.5 * sum(map(str.isalpha, unit.text)):
-        value -= 0.2
-    if count < 3 and not question.wants:
-        value -= 0.12
-    if _NOISE.match(plain(unit.text)) or (" | " in unit.text and "](" in unit.text):
-        value -= 0.3  # a button or a menu
-    if unit.text.rstrip().endswith(":"):
-        value += 0.04 if question.kind in ("list", "how") else -0.06
-    if count < 16 and count:  # a short line about exactly this beats one about something longer-named
-        matched = sum(1 for word in unit.order if any(word in term.forms for term in question.terms))
-        value += 0.09 * matched / count
-    limited = re.match(r"(?:for|if|when|unless|where|some|in (?:some|certain))\b\s*([^,]{0,120})", unit.text, re.I)
-    if limited and count > 8 and "condition" not in question.wants and not any(
-            term.credit(frozenset(words(limited.group(1)))) > 0.9 for term in subject):
-        value -= 0.06  # a special case nobody asked about: the general rule comes first
-    if question.kind == "define" and subject:
-        text = re.sub(r"\s*\([^()]*\)", "", plain(unit.text))  # "Photosynthesis (/ˌfoʊtə…/) is": skip how it is said
-        verb = _DEFINES.search(text)
-        if verb:
-            opening = frozenset(words(text[:verb.start()]))
-            if opening and len(opening) <= 9:
-                exact = sum(any(term.credit(frozenset((word,))) > 0.7 for term in subject) for word in opening) / len(opening)
-                says_what = re.match(r"(?:(?:is|are|was|were) (?:an?|the|any|when|where|how|one)|means?|refers?|stands?|describes?)\b", text[verb.start():])
-                value += (0.18 + 0.2 * exact if says_what else 0.04 + 0.06 * exact) * sum(term.credit(opening) for term in subject) / len(subject)
-        naming = re.search(r"\b(?:known as|called|termed|referred to as|abbreviated as)\s+(?:an?\s|the\s)?((?:\S+\s?){1,5})", text)
-        if naming:
-            value += 0.2 * sum(term.credit(frozenset(words(naming.group(1)))) for term in subject) / len(subject)
-        if any(term.phrases and re.search(rf"{re.escape(term.word)}\s*\(|\({re.escape(term.word)}s?\)", text, re.I) for term in subject):
-            value += 0.4  # spelled out here: "CCC (Credit Clearing Capability)"
-    if question.kind == "how" and (unit.numbered or re.match(r"(?:to|you can|you should|you must|use|first|by)\b", unit.text, re.I)):
-        value += 0.05
-    neighbours = [(a.forms, b.forms) for a, b in pairwise(subject)]
-    if neighbours:  # question words that belong together stay together
-        together = sum(any(unit.order[i] in a and set(unit.order[i + 1:i + 3]) & b.keys() for i in range(count - 1)) for a, b in neighbours)
-        value += 0.08 * together / len(neighbours)
-    return value
-
-
-# ── Writing the reply ───────────────────────────────────────────────────
+# ── The reply ───────────────────────────────────────────────────────────
 
 @dataclass
 class Reply:
-    text: str = ""
+    parts: list[str] = field(default_factory=list)
+    more: list[str] = field(default_factory=list)
     citations: list[dict] = field(default_factory=list)
     found: bool = True
+
+    @property
+    def text(self) -> str:
+        return "\n\n".join(self.parts) + (MORE + "\n\n".join(self.more) if self.more else "")
 
     def cite(self, hit: Hit, start: int, end: int) -> str:
         """Records where something came from and returns its mark."""
@@ -438,34 +58,64 @@ class Reply:
         return f"[{number}]"
 
     def add(self, text: str) -> None:
-        if text and text not in self.text:
-            self.text += ("\n\n" if self.text else "") + text
+        if text and text not in self.parts:
+            self.parts.append(text)
+
+    def add_more(self, text: str) -> None:
+        if text and text not in self.more and len(self.more) < 3:
+            self.more.append(text)
 
 
 def compose(text: str, history: list[dict], shelves: list[Shelf]) -> Reply:
     greeting = _small_talk(text)
     if greeting:
-        return Reply(greeting)
+        return Reply([greeting])
     before: Question | None = None
     for turn in [turn for turn in history if turn["role"] == "user"][-4:]:
         before = read_question(turn["content"], before)[-1]
     reply, missed = Reply(), []
+    if before is None:
+        text = _with_subject(text, shelves)
+    text = _with_capitals(text, shelves)
     for question in read_question(tidied(text), before):
-        prepare(shelves, question.terms)
         if _reply_to(question, shelves, reply):
             continue
         core = main_clause(question.text)
-        if core != question.text:  # the details around a question can hide it
-            shorter = read_question(core, before)[0]
-            prepare(shelves, shorter.terms)
-            if _reply_to(shorter, shelves, reply):
-                continue
+        if core != question.text and _reply_to(read_question(core, before)[0], shelves, reply):
+            continue  # the details around a question can hide it
         missed.append(question)
-    if missed and not reply.text:
+    if missed and not reply.parts:
         _not_found(missed[0], shelves, reply)
     elif missed:
-        reply.add("These documents don't answer the rest: " + " ".join(question.text.rstrip("?.") + "?" for question in missed))
+        reply.add("The documents don't answer the rest: " + " ".join(question.text.rstrip("?.") + "?" for question in missed))
     return reply
+
+
+def _with_subject(text: str, shelves: list[Shelf]) -> str:
+    """"How long does it live?" asked straight away can only mean what the document is about."""
+    papers = [paper for shelf in shelves for paper in shelf.documents.values() if paper["ordinal"] == 0]
+    if len(papers) != 1 or (not _ends_with_it(text) and not re.search(r"\b(?:do|does|did|is|are|was|were|can|has|have|will) (?:it|they|he|she)\b(?! (?:cost|take|say|cover|about|mean|possible|necessary|mandatory|safe|ok))", text, re.I)):
+        return text
+    title = re.split(r"\s[-|–—]\s|:\s", plain(papers[0]["title"]))[0].strip()
+    if not 0 < len(title.split()) <= 4 or read_question(text)[0].kind == "summary":
+        return text
+    return re.sub(r"\b(it|they|he|she)\b", title, text, count=1, flags=re.I)
+
+
+def _with_capitals(text: str, shelves: list[Shelf]) -> str:
+    """"taj mahal" as the document writes it, if it never writes it any other way."""
+    for shelf in shelves:
+        for paper in shelf.documents.values():
+            for name in re.findall(r"[A-Z][\w'’-]+(?: [A-Z][\w'’-]+)*", plain(paper["title"])) if paper["ordinal"] == 0 else ():
+                if re.search(rf"(?<!\w){re.escape(name.lower())}\b", text) and not any(
+                        re.search(rf"(?<![\w/.-]){re.escape(name.lower())}(?:e?s)?(?![\w/.-])", row["text"]) for row in shelf.rows):
+                    text = re.sub(rf"\b{re.escape(name.lower())}\b", name, text)
+    return text
+
+
+def _ends_with_it(text: str) -> bool:
+    """"What causes it?", "how to prevent it"."""
+    return bool(re.search(r"\b(?:causes?|prevents?|treats?|cures?|avoid|spreads?|invented|discovered|founded|wrote|made|created|use|uses?|do|about) it\W*$", text, re.I))
 
 
 def _small_talk(text: str) -> str:
@@ -485,36 +135,696 @@ def _reply_to(question: Question, shelves: list[Shelf], reply: Reply) -> bool:
     subject = [term for term in question.terms if term.weight >= 0.5 and not term.implied]
     if _byline(question, subject, shelves, reply):
         return True
-    if question.kind == "summary" or not subject:
+    if not subject and not question.wants and re.search(r"\b(?:documents?|pages?|files?|pdf|links?|articles?|papers?|this|it)\b", question.text, re.I):
+        question.kind = "summary"
+    if not subject and question.kind != "summary":
+        # "How old do I have to be?" names nothing, so it's about whatever the document is.
+        titles = {term.word: term for shelf in shelves for paper in shelf.documents.values() if paper["ordinal"] == 0 for term in read_question(
+            re.split(r"\s[-|–—]\s", plain(paper["title"]))[0])[0].terms if term.weight >= 0.5}
+        for term in list(titles.values())[:3]:
+            term.weight = 0.5
+            question.terms.append(term)
+        subject = list(titles.values())[:3]
+    if question.kind == "summary":
+        prepare(shelves, question.terms)
         return summarise(question, shelves, reply)
     if question.kind == "compare" and _compare(question, shelves, reply):
         return True
-    hits = _with_facts(find(shelves, question.terms), question, shelves)
-    if question.topic and _section(subject, hits, shelves, reply):
+    ranked, hits, topic, asked = look(question, shelves)
+    if question.topic and question.unit not in _KINDS and _section([term for term in question.terms if term.weight >= 0.5 and not term.implied], hits, shelves, reply):
         return True
-    ranked = _candidates(question, shelves, hits)
+    if (question.kind == "define" or _names_someone(question, asked)) and not question.extreme and _define(question, asked, ranked, shelves, reply):
+        return True
+    if question.wants[:1] == ("name",) and topic and _called(question, topic, hits, shelves, reply):
+        return True
     if question.extreme:
         if _extreme(question, shelves, ranked, reply):
             return True
         # Nothing to compare, so the documents have to say it themselves.
         word = re.search(rf"\b({_HIGH}|{_LOW})\b", question.text, re.I)
-        if word and word.group().lower() not in ("most", "least", "top"):
-            question.terms.append(read_question(word.group().split()[-1])[0].terms[0])
-            question.terms[-1].weight = 1.0
-            question.extreme = 0
+        if word and word.group().lower() in ("most", "least", "top"):
+            superlative = re.compile(r"\b(?:largest|biggest|leading|top|highest|greatest|least|smallest|fewest|lowest)\b", re.I)
+            doing = topic.action if topic and topic.action else next((term for term in question.terms if asked and asked.verb and stem(asked.verb) in term.forms), None)
+
+            def tops(text: str) -> bool:
+                """"the world's largest producer", not "the most damaging pest" in a sentence that also mentions producers."""
+                return any(not doing or doing.credit(frozenset(words(" ".join(text[match.end():].split()[:4])))) >= 0.75 for match in superlative.finditer(text))
+            ranked = [item for item in ranked if item.unit.kind != "row" and tops(plain(item.unit.text))]
+        elif word:
+            wanted = word.group().split()[-1].lower()
+            alike = {stem(other): 0.9 for group in (("largest", "biggest", "greatest"), ("smallest", "tiniest"), ("highest", "tallest")) if wanted in group for other in group}
+            question.terms.append(Term(wanted, 1.0, {**alike, stem(wanted): 1.0}))
+            question.extreme, question.kind = 0, "fact"
             return _reply_to(question, shelves, reply)
+    inline = _lists_inline(question, ranked) if question.kind == "list" else None
+    if inline:
+        _write_sentence(inline, question, asked, ranked, shelves, reply)
+        return True
+    if _headed(question, asked, topic, shelves, reply):
+        return True
+    if question.kind == "list" and ranked and ranked[0].unit.kind == "row" and not ranked[0].unit.header and ranked[0].covered >= 0.8 and ranked[0].score > 1.5:
+        return _write_row(ranked[0], question, asked, ranked, shelves, reply)  # "Official languages: Hindi, English"
+    if question.kind == "list" and _kinds(question, topic, shelves, reply):
+        return True
     if question.kind == "list" and _write_list(ranked[0] if ranked else None, question, hits, shelves, reply):
         return True
-    ranked = [item for item in ranked if item.covered >= CLOSE]
-    if question.wants[:1] in _STRICT:
+    if question.wants[:1] in STRICT:
         ranked = [item for item in ranked if item.fits] or ranked
+    if question.wants[:1] in (("duration",), ("date",), ("frequency",), ("age",), ("measure",), ("percent",)) and ranked:
+        exact = [item for item in ranked if item.kind_of == question.wants[0] and item.covered >= SURE - 0.17]
+        ranked = exact if exact and exact[0].score > ranked[0].score * 0.72 else ranked
+    if asked and asked.wh in ("how", "why") and asked.verb == "die" and topic and _was_killed(asked, topic, hits, shelves, reply):
+        return True
+    if question.wants[:1] == ("person",) and asked and asked.verb and not asked.aux and re.match(r"who\b", asked.wh) and asked.verb.lower() not in _LIGHT:
+        action = next((term for term in question.terms if asked.verb.lower() in (term.word, *term.forms) or stem(asked.verb) in term.forms), None)
+        things = [term for term in question.terms if term is not action and term.weight >= 0.5 and not term.implied]
+        said_so = [(item, agent) for item in ranked[:40] if item.covered >= SURE - 0.12 and (agent := agent_of(item.unit, action, things))]
+        # "Built for: Mumtaz Mahal" doesn't say who built it.
+        facts = [item for item in ranked[:6] if item.unit.kind == "row" and item.covered >= SURE and item.fits and not re.search(
+            r"\b(?:for|in|on|at|from|to|with|of|after)\b", plain(item.unit.cells[0]))]
+        exactly = [item for item in facts if re.search(r"\bby$|(?:or|er)s?$", plain(item.unit.cells[0]).strip()) and not re.match(r"develop|publish|own|maintain", plain(item.unit.cells[0]), re.I)]
+        facts = exactly or facts  # "Designed by" says who made it; "Developer" says who looks after it now
+        if said_so and (not facts or facts[0].score < said_so[0][0].score):
+            item, agent = said_so[0]
+            said = _cased(state(asked, agent, "person") or f"**{agent}**", item.hit.row["text"])
+            reply.add(f"{said} {reply.cite(item.hit, item.unit.start, item.unit.end)}")
+            reply.add_more(f"{_whole(item.unit, _around(item, shelves))} {reply.cite(item.hit, item.unit.start, item.unit.end)}")
+            return True
+        near = _NEARLY.get(asked.verb.lower()) or _NEARLY.get(stem(asked.verb))
+        if near and not facts:  # "commissioned by Shah Jahan" isn't "built by", so it's told in the document's own words
+            alike = Term(near.split()[0], 1.0, {stem(word): 1.0 for word in near.split()})
+            for item in ranked[:40]:
+                agent = agent_of(item.unit, alike, things)
+                if agent and f"by {agent}" in re.sub(r"\bby (?:the )?(?:[a-z-]+ ){0,4}(?=[A-Z])", "by ", plain(item.unit.text)):
+                    reply.add(f"{_mark(shorten(plain(item.unit.text), _asked_words(question), agent, limit=20), agent)} {reply.cite(item.hit, item.unit.start, item.unit.end)}")
+                    reply.add_more(f"{_whole(item.unit, _around(item, shelves))} {reply.cite(item.hit, item.unit.start, item.unit.end)}")
+                    return True
+        if asked.wh == "who":
+            ranked = facts  # nobody is named unless the document says they did it
+    if asked and asked.wh == "where" and asked.aux in ("is", "are") and not asked.verb:
+        ranked = [item for item in ranked if item.unit.kind == "row" or _where(plain(item.unit.text), asked) or (item.about >= 0.7 and re.search(
+            r"\b(?:located|situated|lies|stands|is an? [^,.]{3,60}?) (?:in|near|at|on) (?:the )?[A-Z][a-z]+", plain(item.unit.text)))]
+        boxed = [item for item in ranked if item.unit.kind == "row" and not item.unit.header and re.fullmatch(r"locations?|address|coordinates|place|situated", plain(item.unit.cells[0]).strip(), re.I)
+                 and re.search(r"[A-Z]", plain(item.unit.cells[1]))]
+        ranked = sorted(boxed, key=lambda item: (item.hit.document["ordinal"], item.hit.row["ordinal"]))[:1] + ranked
+    if _FAMED.search(question.text) and topic and not any(_FOR.search(plain(item.unit.text)) and item.about >= 0.7 for item in ranked[:12]):
+        # Nobody says "known for", but the first line about someone says why they matter.
+        first = next((item for item in sorted(ranked, key=lambda item: (item.hit.document["ordinal"], item.hit.row["ordinal"], item.unit.start))
+                      if item.about >= 0.95 and item.unit.kind == "sentence" and re.search(r"\b(?:is|was|are|were) (?:an?|the)\b", plain(item.unit.text))), None)
+        if first:
+            did = re.search(r"\swho\s((?!is\b|was\b|were\b|are\b)[^.;]{10,220})", bare(plain(first.unit.text)))
+            said = sentence(f"{subject_of(first.unit.text)[0].split(',')[0]} {did.group(1)[0]}{shorten(did.group(1), limit=26)[1:]}") if did else shorten(plain(first.unit.text), limit=34)
+            reply.add(f"{_cased(said, first.hit.row['text'])} {reply.cite(first.hit, first.unit.start, first.unit.end)}")
+            reply.add_more(f"{_whole(first.unit, _around(first, shelves))} {reply.cite(first.hit, first.unit.start, first.unit.end)}")
+            return True
+    if question.kind != "how":  # "Find out how…" and "Check if…" send people away instead of answering
+        ranked = [item for item in ranked if item.unit.kind == "row" or not NOISE.match(plain(item.unit.text))]
     if not ranked or not _enough(ranked[0], question, shelves):
         return False
     best = ranked[0]
     if best.unit.kind == "row":
-        _write_row(best, question, ranked, shelves, reply)
-    elif not _write_list(best, question, hits, shelves, reply):
-        _write_sentences(best, question, ranked, shelves, reply)
+        if _write_row(best, question, asked, ranked, shelves, reply):
+            return True
+        ranked = [item for item in ranked if item.unit.kind != "row"]
+        if not ranked or not _enough(ranked[0], question, shelves):
+            return False
+        best = ranked[0]
+    if (question.kind != "why" or SHAPES["reason"].search(best.unit.lead)) and _write_list(best, question, hits, shelves, reply):
+        return True
+    _write_sentence(best, question, asked, ranked, shelves, reply)
+    return True
+
+
+_FOR = re.compile(r"\b(?:known|famous|renowned|noted|celebrated|remembered) for\b", re.I)
+# Not the same as doing it, but the closest a document may come to saying who did.
+_NEARLY = {"built": "commission construct design order", "made": "create design develop", "created": "found establish design develop introduce propose",
+           "invented": "propose introduce develop conceive devise", "discovered": "identify isolate propose", "started": "found establish launch"}
+
+
+def _kinds(question: Question, topic: Topic | None, shelves: list[Shelf], reply: Reply) -> bool:
+    """The types of something, from the names of a document's own sections: "Shield volcanoes", "Mud volcanoes", "Supervolcanoes"."""
+    if not re.fullmatch(r"types?|kinds?|sorts?|categories|forms|varieties", question.unit or ""):
+        return False
+    subject = [term for term in question.terms if term.weight >= 0.5 and not term.implied and not term.type_word]
+    if len(subject) != 1:
+        return False
+    root = next(iter(subject[0].forms))
+    for shelf in shelves:
+        kinds: dict[str, tuple[Hit, int, int]] = {}
+        for row in shelf.rows:
+            if shelf.documents[row["document_id"]]["ordinal"]:
+                continue
+            for match in re.finditer(r"^#{3,5}\s+(.+)$", row["text"], re.M):
+                name = re.sub(r"\s*\([^)]*\)", "", plain(match.group(1))).strip()
+                last = words(name)[-1:] or [""]
+                if len(name.split()) <= 4 and last[0].endswith(root) and words(name) != [root] and not re.match(r"(?:the|other|types?|kinds?|list|famous|notable|examples?)\b", name, re.I):
+                    kinds.setdefault(name, (Hit(row, shelf.documents[row["document_id"]]), match.start(1), match.end(1)))
+        if len(kinds) >= 3:
+            shown = list(kinds.items())[:8]
+            reply.add("\n".join(f"- {name} {reply.cite(*place)}" for name, place in shown))
+            return True
+    return False
+
+
+# What a section about it is usually called.
+_SECTIONS = {
+    "treat": "treatment treatments therapy management", "caus": "cause causes origin origins etiology", "cause": "cause causes origin origins etiology",
+    "prevent": "prevention", "diagnos": "diagnosis", "measur": "measure measures measurement", "make": "production preparation processing brewing manufacture making",
+    "produc": "production cultivation", "spread": "transmission spread", "work": "mechanism operation function structure design principle principles", "form": "formation", "symptom": "symptoms signs",
+    "discover": "discovery", "grow": "cultivation", "eat": "diet feeding food", "reproduc": "reproduction", "typ": "types classification", "type": "types classification",
+}
+
+
+def _headed(question: Question, asked: Asked | None, topic: Topic | None, shelves: list[Shelf], reply: Reply) -> bool:
+    """In a document about asthma, the section called "Treatment" is where "how is asthma treated" is answered."""
+    if question.kind not in ("how", "why", "list") or (not asked and not question.unit):
+        return False
+    turn = asked.verb.split(" ")[-1] if asked and asked.verb else question.unit
+    names = next((frozenset(words(value)) for key, value in _SECTIONS.items() if turn and stem(turn).startswith(key) and len(stem(turn)) <= len(key) + 2), None)
+    if not names:
+        return False
+    subject = [term for term in question.terms if term.weight >= 0.3 and not term.implied and not term.type_word and not (frozenset(term.forms) & names)
+               and term.word != turn and stem(term.word) != stem(turn)]
+    for shelf in shelves:
+        for row in shelf.rows:
+            title = frozenset(words(plain(shelf.documents[row["document_id"]]["title"])))
+            units = units_of(shelf, row)
+            for place, unit in enumerate(units):
+                heading = unit.heading
+                if not heading & names or len(heading) > 4 or (place and units[place - 1].section == unit.section):
+                    continue
+                extra = [word for word in heading - names if not any(term.credit(frozenset((word,))) >= 0.8 for term in subject)]
+                if extra or not all(term.credit(title | heading) >= 0.8 for term in subject):
+                    continue
+                part = [other for other in units[place:] if other.section == unit.section and not NOISE.match(plain(other.text)) and other.kind != "code"]
+                hit = Hit(row, shelf.documents[row["document_id"]])
+                told = [other for other in part if other.kind == "sentence" and len(other.order) > 4 and not other.is_question and not _caption(other)][:6]
+                part = [other for other in part if other.kind not in ("item", "line") or not turned_away(other.lead, question.text)]
+                block = [other for other in part if other.kind in ("item", "line") and other.block == next((u.block for u in part if u.kind in ("item", "line")), -1)]
+                if not told and len(block) < 2 and not any(other.kind == "row" for other in part):
+                    continue
+                wanted = _asked_words(question)
+                table = [other for other in part if other.kind == "row" and other.header and other.cells and other.cells[0]]
+                if question.kind == "list" and len(table) > 1 and len(block) < 2:  # a table of the types: its first column names them
+                    names = list(dict.fromkeys(plain(other.cells[0]) for other in table))[:10]
+                    reply.add("\n".join(f"- {name}" for name in names) + f" {reply.cite(hit, table[0].start, table[-1].end)}")
+                    reply.add_more(_markdown_table(table[0].header, [other.cells for other in table[:10]]))
+                    return True
+                if len(block) > 1 and (question.kind == "list" or block[0].lead.endswith(":")):
+                    _show_list(block, hit, question, reply)
+                else:
+                    # Two sentences at most, starting with the one that speaks of the thing itself.
+                    first = max(range(len(told)), key=lambda i: (2 * bool(told[i].words & names) + any(term.credit(told[i].words) >= 0.8 for term in subject), -i))
+                    chosen = told[first:first + 2]
+                    said = [shorten(plain(other.text), wanted, limit=24) for other in chosen]
+                    if len(" ".join(said).split()) > 44:
+                        said, chosen = said[:1], chosen[:1]
+                    reply.add(f"{' '.join(said)} {reply.cite(hit, chosen[0].start, chosen[-1].end)}")
+                full = " ".join(_shown(other.text) for other in told)
+                if full:
+                    reply.add_more(f"{full} {reply.cite(hit, told[0].start, told[-1].end)}")
+                return True
+    return False
+
+
+def _lists_inline(question: Question, ranked: list[Found]) -> Found | None:
+    """A sentence that is itself the list: "The most common early symptoms are fever, headache and chills."."""
+    focus = counted(question.unit) if question.unit else set()
+    for item in ranked[:12]:
+        if item.unit.kind != "sentence" or item.covered < 0.8 or not focus:
+            continue
+        opening, rest = subject_of(item.unit.text)
+        if focus & set(words(opening)) and re.match(r"(?:are|include|includes|were)$", rest[0] if rest else "", re.I) and re.search(
+                r",.*\b(?:and|or)\b", " ".join(rest)) and not item.unit.text.rstrip().endswith(":"):
+            return item
+    return None
+
+
+def _called(question: Question, topic: Topic, hits: list[Hit], shelves: list[Shelf], reply: Reply) -> bool:
+    """The name that goes with a thing: "the Pragyan rover", "the rover, Pragyan"."""
+    head = re.escape(topic.terms[-1].word)
+    counts: dict[str, list] = {}
+    for hit in hits:
+        for unit in units_of(next(shelf for shelf in shelves if hit.document["id"] in shelf.documents), hit.row):
+            for match in re.finditer(rf"\b{head}s?(?: is| was)?(?:,| \(| called| named| known as)\s*(?:the )?([A-Z][\w'’-]+(?: [A-Z][\w'’-]+)*)|(?<=[a-z] )([A-Z][\w'’-]+) {head}\b",
+                                     plain(unit.text)):
+                counts.setdefault(match.group(1) or match.group(2), []).append((hit, unit))
+    if not counts:
+        return False
+    name, seen = max(counts.items(), key=lambda pair: len(pair[1]))
+    if len(seen) < 2:
+        return False
+    hit, unit = seen[0]
+    reply.add(f"The {' '.join(term.word for term in topic.terms)} is called **{name}**. {reply.cite(hit, unit.start, unit.end)}")
+    return True
+
+
+def _was_killed(asked: Asked, topic: Topic, hits: list[Hit], shelves: list[Shelf], reply: Reply) -> bool:
+    """How someone died, where the documents say somebody else did it."""
+    killing = Term("kill", 1.0, {stem(word): 1.0 for word in ("kill", "murder", "assassinate", "shot", "execute")})
+    for hit in hits:
+        for unit in units_of(next(shelf for shelf in shelves if hit.document["id"] in shelf.documents), hit.row):
+            agent = agent_of(unit, killing, topic.terms)
+            word = re.search(r"\b(assassinated|murdered|shot|killed|executed)\b", plain(unit.text))
+            if agent and word:
+                said = _cased(sentence(f"{asked.subject} was {word.group(1)} by **{agent}**"), hit.row["text"])
+                reply.add(f"{said} {reply.cite(hit, unit.start, unit.end)}")
+                reply.add_more(f"{_shown(unit.text)} {reply.cite(hit, unit.start, unit.end)}")
+                return True
+    return False
+
+
+_LIGHT = frozenset(["get", "gets", "have", "has", "need", "needs", "want", "wants", "use", "uses", "pay", "pays", "is", "are", "can", "do", "does"])
+
+
+def _names_someone(question: Question, asked: Asked | None) -> bool:
+    """"Who is Marie Curie?" asks what she is, unlike "Who is the head of department?"."""
+    return bool(asked and asked.wh == "who" and asked.aux in ("is", "are", "was", "were") and not asked.verb and not re.match(
+        r"(?:the|a|an|my|your|our|in|on|it|this|that|responsible|eligible|allowed|entitled)\b", asked.subject, re.I))
+
+
+def _enough(best: Found, question: Question, shelves: list[Shelf]) -> bool:
+    # "How much…" is only answered by an amount, however well a sentence matches otherwise.
+    if question.wants[:1] in STRICT and (not best.fits or (best.unit.kind != "row" and best.own < 0.3 and best.covered < 0.75)):
+        return False
+    if question.unit in _KINDS and question.kind == "list" and best.unit.kind != "row" and not _DIVIDED.search(plain(best.unit.text)) and not counted(question.unit) & best.unit.words:
+        return False  # it mentions the thing, but no types of it
+    if question.wants[:1] == ("duration",) and re.search(r"\btakes?\b", question.text) and not best.fits:
+        return False
+    if best.covered >= SURE:
+        return True
+    # Something named in the question that these documents never mention can't be answered by a near miss.
+    if any(term.name and not _known(term, shelves) for term in question.terms):
+        return False
+    return best.covered >= SURE - (0.12 if best.fits else 0.05)
+
+
+def _known(term: Term, shelves: list[Shelf]) -> bool:
+    return any(form in shelf.postings for shelf in shelves for form, value in term.forms.items() if value >= 0.7) or any(
+        all(form in shelf.postings for form in phrase) for shelf in shelves for phrase, _ in term.phrases)
+
+
+# ── Wording ─────────────────────────────────────────────────────────────
+
+def _shown(text: str) -> str:
+    """Safe to show inside an answer: no headings, no bracketed numbers that look like our own citations."""
+    text = re.sub(r"\[(\d{1,3})\](?!\()", r"(\1)", text)
+    return re.sub(r"\s+", " ", re.sub(r"^#+\s*", "", text)).strip()
+
+
+def _cased(text: str, source: str) -> str:
+    """Gives names typed in lower case the capitals they have in the document: "mount everest"."""
+    def fix(match: re.Match) -> str:
+        word = match.group()
+        proper = word[:1].upper() + word[1:]
+        for form in (proper, word.upper()):
+            if len(word) > 1 and re.search(rf"(?:^|\s)[a-z]+[,;]? {re.escape(form)}\b", source) and not re.search(rf"(?<![\w-]){re.escape(word)}\b", source):
+                return form
+        return word
+    return re.sub(r"(?<![\w*])[a-z][\w'’-]*", fix, text)
+
+
+def _qualified(text: str, value: str) -> str:
+    """The value with the words that limit it: "up to 14 days", not "14 days"."""
+    match = re.search(rf"\b((?:up to|upto|at least|at most|no more than|not more than|more than|less than|about|around|approximately|over|under|nearly|almost|"
+                      rf"within|a maximum of|a minimum of)\s+){re.escape(value)}", text, re.I)
+    if not match or re.match(r"a (?:max|min)", match.group(1), re.I):
+        return value
+    return f"{match.group(1).lower().replace('upto', 'up to').strip()} {value}"
+
+
+def _mark(text: str, value: str) -> str:
+    """Puts the words that answer the question in bold."""
+    value = value.strip(" ,.;:")
+    if not value or "**" in text or len(value) > 70 or len(value) > len(text) * 0.85:
+        return text
+    found = re.search(rf"(?<!\w){re.escape(value)}(?!\w)", text)
+    return f"{text[:found.start()]}**{value}**{text[found.end():]}" if found else text
+
+
+_FIGURES = re.compile(r"\d(?:[\d,.:]*\d)?")
+
+
+def _faithful(said: str, *sources: str) -> bool:
+    """Every figure in an answer must stand in the document (or the question) exactly as written."""
+    known = set(_FIGURES.findall(" ".join(sources)))
+    return all(figure in known for figure in _FIGURES.findall(re.sub(r"\[\d+\]", "", said)))
+
+
+def _named(text: str, name: str) -> str:
+    """Puts the name back where a sentence starts with "it" or "they"."""
+    if not name or len(name.split()) > 6:
+        return text
+    name = re.sub(r"^(?:An?)\b", "The", name[:1].upper() + name[1:])
+    several = is_plural(name)
+    text = re.sub(r"^(It|He|She)['’]s\b", r"\1 is", text)
+    match = re.match(r"(It|They|He|She|Its|Their|His|Her)\b", text)
+    if not match:
+        return text
+    word = match.group(1)
+    if word in ("Its", "Their", "His", "Her"):
+        return f"{name}{'’' if several and name.endswith('s') else '’s'}{text[match.end():]}"
+    if (word == "They") != several:
+        return text  # not clearly the same thing
+    return name + text[match.end():]
+
+
+def _asked_words(question: Question) -> frozenset[str]:
+    return frozenset(form for term in question.terms if term.weight >= 0.3 for form, value in term.forms.items() if value >= 0.8)
+
+
+def _whole(unit: Unit, units: list[Unit]) -> str:
+    """The document's own wording, with the sentence before it when it leans on that."""
+    place = units.index(unit)
+    first = place
+    while first and place - first < 2 and units[first - 1].block == unit.block and re.match(r"(?:it|they|this|these|that|those|such|he|she)\b", units[first].text, re.I):
+        first -= 1
+    return " ".join(_shown(other.text) for other in units[first:place + 1])
+
+
+# ── One thing said ──────────────────────────────────────────────────────
+
+def _same_subject(best: Found, asked: Asked, text: str, question: Question) -> bool:
+    """Whether a sentence speaks of what the question does. "Going with a celebrity guide can cost £100,000" isn't what climbing costs."""
+    opening, _ = subject_of(text)
+    if 0 < best.about < 0.95 and re.search(r"\d", opening) and not frozenset(words(opening)) <= _asked_words(question):
+        return False  # "Python 3.0, released in 2008" isn't when Python was released
+    if best.about >= 0.7 or not opening or _refers(opening) or not asked.subject:
+        return True
+    if re.match(r"(?:the )?(?:total |average |usual )?(?:cost|price|fee|rate|charge)", opening, re.I):
+        return True
+    if re.fullmatch(r"(?:i|we|you|one)", asked.subject, re.I):
+        return bool(re.match(r"(?:you|a |an |each |every |most |all )?\s*(?:\w+ )?(?:you|learners?|students?|employees?|workers?|applicants?|people|staff|anyone|visitors?|users?|members?)\b", opening, re.I)
+                    ) or bool(frozenset(words(opening)) & _asked_words(question))
+    return bool(frozenset(words(opening)) & frozenset(words(f"{asked.subject} {asked.rest}")))
+
+
+_LIMITED = re.compile(r"(?:^(?:for|if|when|unless|where|with|under|some|in (?:some|certain|this|these))\b[^,]{3,120},|\b(?:if|unless|except|provided|only when|only if|depending on)\b.{3,90})", re.I)
+
+
+def _write_sentence(best: Found, question: Question, asked: Asked | None, ranked: list[Found], shelves: list[Shelf], reply: Reply) -> None:
+    unit, units = best.unit, _around(best, shelves)
+    text = plain(unit.text)
+    joined = unit.kind == "item" and re.search(r"\b(?:if|when|to|you|that|must|for|are|is|can|by|with|be|who|because|unless|cannot|not)\s*:$", plain(unit.lead))
+    if joined:  # "You cannot use this service if:" + "you're outside the UK"
+        text = f"{plain(unit.lead).rstrip(' :')} {text[0].lower() + text[1:]}"
+    span = answer_span(unit, question, text) if question.wants else None
+    value = text[span[0]:span[1]].strip(" ,.;:") if span else ""
+    if best.asked:
+        return _write_section_answer(best, units, question, reply)
+
+    if asked and asked.wh == "how" and asked.verb == "die" and (cause := re.search(r"\b(?:of|from) ((?:an? |the )?(?!the \d)[a-z][\w-]+(?: [\w-]+){0,2})(?=[,.;]| (?:likely|after|in|at|on|caused|following)\b|$)", text)):
+        value, span = cause.group(1), (*cause.span(1), "cause")
+    wanted = _asked_words(question)
+    key = frozenset(form for term in question.terms if asked and asked.verb and term.word in (asked.verb, asked.verb + "s") for form in term.forms)
+    short = shorten(text, wanted, value, key=key, examples=question.kind == "list")
+    said = ""
+    if asked and asked.wh == "where":
+        said = _where(text, asked)
+    elif value and asked:
+        # The question turned round, unless the sentence offers several answers that need telling apart.
+        kind = SHAPES.get(span[2])
+        rivals = {match.group().strip() for match in kind.finditer(text)} if kind and span[2] not in ("person", "name", "place", "condition", "reason") else set()
+        if span[2] == "date" and re.search(rf"{re.escape(value)}\s?[–-]\s?\w|\w\s?[–-]\s?{re.escape(value)}", text):
+            rivals = set()  # one end of "(1 September 1939 – 2 September 1945)", already told apart
+        # A rule that holds only "for long texts" or "if you apply by post" is never restated without saying so.
+        limited = _LIMITED.search(text) and not (set(words(_LIMITED.search(text).group(0))) <= _asked_words(question) | {value.lower()})
+        # "Commissioned in 1631, to be built in memory of…" doesn't say it was built in 1631.
+        planned = asked.verb and re.search(rf"\bto be {re.escape(asked.verb)}\b", text, re.I) and asked.aux in ("was", "were", "did")
+        if (len(rivals) < 2 or len(short.split()) > 24) and not limited and not planned and _same_subject(best, asked, text, question):
+            said = state(asked, _qualified(text, value) if span[2] in ("number", "duration", "money", "percent", "measure") else value, span[2]) or ""
+        if len(short.split()) <= 12 and best.about >= 0.7 and not re.match(r"(?:it|they|he|she|this)\b", short, re.I):
+            said = ""  # the document already says it simply
+    if not said:
+        said = _yes_or_no(question, asked, best, short) or _named(short, best.stands_for)
+        if value and span[2] not in ("reason", "condition"):
+            said = _mark(said, _qualified(said, value) if _qualified(said, value) in said else value)
+    said = _cased(said, best.hit.row["text"])
+    if not _faithful(said, text, question.text):
+        said = _mark(sentence(text), value)
+    start = unit.start
+    unclear = re.match(r"(?:It|They)\b(?! (?:costs?|takes?))", said) and not best.stands_for
+    if (unclear or re.match(r"(?:This|These|That|Those|Such)\b", said)) and units.index(unit) and units[units.index(unit) - 1].block == unit.block:
+        earlier = units[units.index(unit) - 1]
+        said, start = f"{shorten(plain(earlier.text), wanted)} {said}", earlier.start
+    famed = re.search(r"\b(?:best |well |widely |mainly |chiefly )?(?:known|famous|renowned|noted|celebrated|remembered) for ([^.;]{5,160})", text, re.I) if _FAMED.search(question.text) else None
+    if famed and (person := re.search(r"\b(?:is|was|are|were)\s+(.+?)(?:\s+(?:famous|known|remembered|renowned|important)\b)", question.text, re.I)):
+        about = subject_of(text)[0].split(",")[0] or person.group(1)
+        said = _cased(sentence(f"{about} is best known for **{shorten(famed.group(1), limit=18).rstrip('.')[0].lower() + shorten(famed.group(1), limit=18).rstrip('.')[1:]}**"), text)
+    elif question.kind == "why" and not SHAPES["reason"].search(text):
+        said = f"The document doesn't give a reason. What it does say: {said[0].lower() + said[1:] if re.match(r'(?:The|A|An|In|It)\b', said) else said}"
+    lead_in = "" if joined else unit.lead if unit.kind in ("line", "item") and unit.lead.endswith(":") and len(unit.order) < 9 else ""
+    if lead_in and not re.match(r".*\*\*", said) and len(plain(lead_in).split()) < 14:
+        said = sentence(f"{plain(lead_in).rstrip(':')}: {said[0].lower() + said[1:]}")
+    block, owner = _what_follows(unit, units, best.hit, shelves)
+    if block and owner is not best.hit:
+        reply.add(f"{said.rstrip('.')}: {reply.cite(best.hit, start, unit.end)}")
+        reply.add(f"{_listing(block, question)} {reply.cite(owner, block[0].start, block[-1].end)}")
+        return
+    reply.add(f"{said.rstrip('.') + ':' if block else said} {reply.cite(best.hit, start, (block[-1] if block else unit).end)}")
+    if block:
+        reply.add(_listing(block, question))
+    whole = _whole(unit, units)
+    if len(plain(whole).split()) > len(plain(said).split()) + 7:
+        reply.add_more(f"{whole} {reply.cite(best.hit, start, unit.end)}")
+    _also(best, question, ranked, shelves, reply)
+
+
+def _write_section_answer(best: Found, units: list[Unit], question: Question, reply: Reply) -> None:
+    """The document asks this very question itself: its own answer, shortened."""
+    place = units.index(best.unit)
+    first = last = place
+    lead = best.unit.lead
+    while first and units[first - 1].lead == lead and lead and not units[first - 1].is_question:
+        first -= 1
+    while last + 1 < len(units) and units[last + 1].lead == lead and not units[last + 1].is_question:
+        last += 1
+    part = [unit for unit in units[first:last + 1] if re.search(r"[^\W\d_]", unit.text) and not NOISE.match(plain(unit.text))] or [best.unit]
+    mark = reply.cite(best.hit, part[0].start, part[-1].end)
+    if len(part) > 1 and all(unit.kind in ("item", "line") for unit in part):
+        reply.add(f"{_listing(part, question)} {mark}")
+        return
+    wanted = _asked_words(question)
+    said = [shorten(plain(unit.text), wanted, limit=26) for unit in part if unit.kind == "sentence" or len(unit.order) > 3][:4]
+    kept: list[str] = []
+    for text in said:
+        if kept and sum(len(other.split()) for other in kept) + len(text.split()) > 34:
+            break
+        kept.append(text)
+    reply.add(f"{' '.join(kept)} {mark}")
+    if len(part) > len(kept):
+        reply.add_more(" ".join(_shown(unit.text) for unit in part[:8]) + f" {mark}")
+
+
+def _also(best: Found, question: Question, ranked: list[Found], shelves: list[Shelf], reply: Reply) -> None:
+    """One or two more passages that bear on it, kept out of sight until asked for."""
+    said = set(best.unit.words)
+    for item in ranked[1:14]:
+        if len(reply.more) >= 3 or item.score < best.score * 0.8 or item.covered < SURE:
+            break
+        unit = item.unit
+        if unit.kind in ("row", "code") or unit.text.endswith(":") or len(unit.order) < 5 or len(unit.words & said) > 0.7 * len(unit.words):
+            continue
+        reply.add_more(f"{_whole(unit, _around(item, shelves))} {reply.cite(item.hit, unit.start, unit.end)}")
+        said |= unit.words
+
+
+_PLACED = re.compile(
+    r"\b(?:native to|found (?:only |mainly |mostly )?(?:in|at|on|across|throughout)|occurs? (?:in|across|throughout)|lives? (?:in|on|across)|inhabits?|"
+    r"located (?:in|at|on|near)|situated (?:in|at|on|near)|based (?:in|at)|distributed (?:in|across|throughout)|restricted to|"
+    r"ranges? (?:across|throughout|over)|originat\w+ (?:in|from)|born (?:in|at)|died (?:in|at)|held (?:in|at)|takes? place (?:in|at)|launched from|grown in|headquartered in|lies (?:in|on))\s+"
+    r"((?:[^,.;()]|,(?= [A-Z]))+)")
+
+
+def _where(text: str, asked: Asked) -> str:
+    match = _PLACED.search(bare(text))
+    if not match:
+        return ""
+    there = re.split(r"\s(?:where|which|that|who|and (?:is|was|it|has|have|are|were)|because|since|with|from|until|between|as|to|for|when|by|on \d)\b", match.group(1))[0].strip()
+    if not 0 < len(there.split()) <= 14:
+        return ""
+    before = re.search(r"\b(in|at|on|near|across|throughout|from)\s+$", text[:text.find(match.group(1))] or "")
+    return state(asked, f"{before.group(1) if before else 'in'} {there}", "place") or ""
+
+
+def _yes_or_no(question: Question, asked: Asked | None, best: Found, said: str) -> str:
+    """"Yes" or "No" only when the sentence is squarely about the same thing and says all of it."""
+    if not asked or asked.wh or not asked.aux or best.own < 0.9:
+        return ""
+    opening, rest = subject_of(said)
+    yours = re.fullmatch(r"(?:i|we|you)", asked.subject, re.I)
+    held_by = frozenset(words(re.split(r"\s(?:of|in|on|for|from|with)\s", opening)[0]))
+    asked_about = frozenset(words(asked.subject))
+    same = (best.about >= 0.95 and _refers(best.unit.text)) or bool(asked_about and asked_about <= held_by and len(held_by) <= len(asked_about) + 1) or (yours and re.match(r"(?:you|learners?|students?|employees?|workers?|applicants?|people|staff|anyone|visitors?|users?)\b", opening, re.I))
+    if not same:
+        return ""
+    opposite = r"\b(?:not|never|no longer|cannot|can't|isn't|aren't|don't|doesn't|won't|must not|may not|n't)\b"
+    held, denied = said, re.search(opposite, " ".join(rest[:6]), re.I)
+    # "Although it was claimed he was engaged, Newton never married": a "never" anywhere else leaves it to the reader.
+    if not denied and re.search(opposite + r"|\b(?:although|though|claimed|alleged|rumou?red|without|hardly|rarely)\b", held, re.I):
+        return ""
+    # "You can be fined" isn't a yes to "can I drive without one".
+    if re.match(r"(?:can|may|could)$", asked.aux) and not denied:
+        allowed = re.search(r"\b(?:can|may|could)\s+(?:also\s|still\s|usually\s|only\s)?([a-z]+)", held)
+        if not allowed or stem(allowed.group(1)) != stem(asked.verb):
+            return ""
+    if re.search(r"\b(?:without|not|never|no|avoid|stop)\b|n't", question.text, re.I) or (re.search(r"\b(?:if|unless|except|only|some|sometimes|depends|usually|may)\b", held, re.I) and not denied):
+        return ""
+    return f"{'No' if denied else 'Yes'}. {_named(said, best.stands_for)}"
+
+
+# ── What something is ───────────────────────────────────────────────────
+
+def _refers(text: str) -> bool:
+    return bool(re.match(r"(?:it|they|he|she|this|these)\b", text, re.I))
+
+
+def _opens_on(subject: list[Term], shelves: list[Shelf], question: Question, reply: Reply) -> bool:
+    """How the section called "Smart contracts" begins, when nothing says outright what one is."""
+    for shelf in shelves:
+        for row in sorted(shelf.rows, key=lambda row: (shelf.documents[row["document_id"]]["ordinal"], row["ordinal"])):
+            units = units_of(shelf, row)
+            for place, unit in enumerate(units):
+                # "Salt Satyagraha (Salt March/Civil Disobedience Movement)" is three names for one thing.
+                names = [frozenset(words(name)) for name in re.split(r"[()/]", unit.section) if name.strip()]
+                if not any(len(name) <= len(subject) + 1 and all(term.credit(name) >= 0.9 for term in subject) for name in names) or (place and units[place - 1].section == unit.section):
+                    continue
+                if not (place or row["text"].lstrip().startswith("#")):
+                    continue  # carried on from an earlier passage
+                told = [other for other in units[place:] if other.section == unit.section and other.kind == "sentence" and len(other.order) > 4
+                        and not other.is_question and not NOISE.match(plain(other.text))][:10]
+                phrase = " ".join(term.word for term in subject)
+                begin = next((i for i, other in enumerate(told) if phrase in plain(other.text).lower()), 0)
+                begin -= bool(begin and re.match(r"(?:this|it|they|these|he|she)\b", plain(told[begin].text), re.I))
+                told = told[begin:begin + 3]
+                if not told or not any(term.credit(told[0].words) >= 0.8 for term in subject):
+                    continue
+                hit = Hit(row, shelf.documents[row["document_id"]])
+                count = 2 if len(told) > 1 and (len(told[0].order) < 9 or phrase not in plain(told[0].text).lower()) else 1
+                said = " ".join(shorten(plain(other.text), _asked_words(question), limit=26) for other in told[:count])
+                reply.add(f"{said} {reply.cite(hit, told[0].start, told[count - 1].end)}")
+                reply.add_more(f"{' '.join(_shown(other.text) for other in told)} {reply.cite(hit, told[0].start, told[-1].end)}")
+                return True
+    return False
+
+
+def _spell_out(named: str, spelled: str, ranked: list[Found], reply: Reply) -> bool:
+    if not ranked:
+        return False
+    source = next((item for item in ranked if spelled.lower() in plain(item.unit.text).lower()), ranked[0])
+    reply.add(f"{named.upper() if len(named) < 7 else named} stands for **{spelled}**. {reply.cite(source.hit, source.unit.start, source.unit.end)}")
+    reply.add_more(f"{_shown(source.unit.text)} {reply.cite(source.hit, source.unit.start, source.unit.end)}")
+    return True
+
+
+def _define(question: Question, asked: Asked | None, ranked: list[Found], shelves: list[Shelf], reply: Reply) -> bool:
+    named = asked.subject if asked and asked.subject and not asked.verb and asked.wh in ("what", "who") else re.sub(
+        r"^(?:.*\babout|.*?\b(?:explain|describe|define|definition of|meaning of|what does|mean by|is meant by))\s+", "", question.text.strip(" ?.!"), flags=re.I)
+    named = re.sub(r"\s+(?:mean|stand for|refer to)$", "", named, flags=re.I).strip()
+    subject = [term for term in question.terms if term.weight >= 0.5 and not term.implied and not (asked and asked.verb == "stand" and term.word.startswith("stand"))]
+    if not named or not subject or len(named.split()) > 6:
+        return False
+
+    spelled = next((shelf.spelled[term.word] for shelf in shelves for term in subject if len(subject) == 1 and term.word in shelf.spelled), "")
+    if spelled and re.search(r"\bstands? for\b|\bshort for\b|\bfull (?:form|name)\b|\bacronym\b", question.text, re.I):
+        return _spell_out(named, spelled, ranked, reply)
+    if asked and asked.verb == "stand" and len(subject) == 1:  # "Deoxyribonucleic acid (…; DNA) is"
+        for item in ranked:
+            full = re.match(rf"([A-Z][\w'’-]+(?: [\w'’-]+){{0,5}})\s*\((?:[^()]*\W)?{re.escape(subject[0].word.upper())}\W", plain(item.unit.text))
+            if full:
+                return _spell_out(subject[0].word, full.group(1), [item], reply)
+    options = []
+    called = re.sub(r"(?:\\ |\\-|-| )", "[- ]", re.escape(re.sub(r"^(?:the|an?) ", "", named, flags=re.I)))
+    subject_words = frozenset(next(iter(term.forms)) for term in subject)
+    for item in ranked:
+        if item.unit.kind in ("row", "code") or item.covered < SURE:
+            continue
+        text = bare(plain(item.unit.text))
+        opening, rest = subject_of(text)
+        introduced = re.search(rf"\b(?:propose|present|introduce|describe|develop|created?|is|are)\s(an?\s[^,]{{5,80}}),\s(?:the\s|called\s|an?\s)?{re.escape(re.sub(r'^(?:the|an?) ', '', named, flags=re.I))}\b(,\s[^.;]{{5,110}})?", text, re.I)
+        defined = re.search(rf"\bdefined? (?:an?\s|the\s)?{called}\s(?:as|to be|to mean)\s(.{{5,}})", text, re.I)
+        bracketed = re.search(r"((?:[^.;]|\.(?=\d)){8,}?)\s*\((?:also |sometimes |commonly )?(?:known as|called|or)\s+([^)]*)\)", plain(item.unit.text))
+        flipped = re.search(r"^(.{12,}?)(?:\s(?:is|are|was|were)|\s[-–—]|,)\s(?:known as|called|termed|referred to as)\s(?:an?\s|the\s)?[‘'\"“]?([\w -]{2,40}?)[’'\"”]?(?:[.,;]|$)", text)
+        labelled = re.match(r"([^:–]{2,60}?)\s*(?::|\s–|\s-)\s+(\S.{8,})", text)
+        # "The hyperinflation in Venezuela is…" is one case of it, not what it is.
+        narrower = re.search(r"\s(?:in|of|at|on|from|for|with|during)\s", opening) and not re.search(r"\s(?:in|of|at|on|from|for|with|during)\s", named)
+        if item.about >= 0.95 and not narrower and rest and re.match(r"(?:is|are|was|were|means|refers|stands|describes)$", rest[0], re.I):
+            what = definition(text, named) if not _refers(text) else None
+            solid = re.match(r"(?:an?|the|any|one|when|where|how)\b|\S+['’]s?\s", what or "") or (rest[0].lower() in ("are", "were") and not re.match(
+                r"(?:held|made|found|used|known|given|kept|built|seen|\w+ed)\b", what or "", re.I))
+            if what and solid and not subject_words <= frozenset(words(what)) and not re.match(r"(?i:also|something|a (?:thing|topic|matter|subject)\b)|(?:born|best known|a notable|an example|an? \w+ example|one of|not|often|also|usually|sometimes|\w+ed\b|\w+ly\b|able|due|limited|near|in|on|at|home|bounded|bordered|located|part|known|considered|divided|available|subject|used|important|common|now|still|one of the most)\b", what):
+                options.append((item.score + 0.3 + (0.2 if re.match(r"(?:an?|the|any|one|when|where)\b", what) else 0), item, opening, rest[0], what))
+        elif item.about >= 0.7 and rest and re.match(r"(?:consists?|comprises?|involves?|describes|means)$", rest[0], re.I):
+            options.append((item.score - 0.05, item, "", "", shorten(text, limit=24)))
+        elif flipped and all(term.credit(frozenset(words(flipped.group(2)))) >= 0.8 for term in subject) and len(
+                words(flipped.group(2))) <= len(subject) and not re.match(r"(?:this|it|these|that|they|such)\b", flipped.group(1), re.I):
+            options.append((item.score + 0.15, item, named, "is", shorten(flipped.group(1), limit=22).rstrip(".")))
+        elif defined:
+            options.append((item.score + 0.3, item, named, "is", shorten(defined.group(1), limit=22).rstrip(".")))
+        elif introduced:
+            options.append((item.score + 0.25, item, named, "is", shorten(introduced.group(1) + (introduced.group(2) or ""), limit=22).rstrip(".")))
+        elif bracketed and any(len(name) <= len(subject) and all(term.credit(name) >= 0.8 for term in subject) for name in (
+                frozenset(words(re.sub(r"\b(?:entitlement|scheme|system|method|process|rule|service|program(?:me)?)\b", "", part))) for part in re.split(r",\s|\sor\s", bracketed.group(2)))):
+            what = re.sub(r"^.*\b(?:to|is|are|have|get|receive|called)\s(?=\S+\s\S)", "", bracketed.group(1))
+            options.append((item.score + 0.2, item, named, "is", shorten(what, limit=22).rstrip(".")))
+        elif aside := re.search(rf"(?:^|\b(?:the|an?|called|of)\s){called}[’'\"”]?\s[-–—]\s((?:an?|the)\s[^.;]{{8,110}})", re.sub(r"(?<!\w)[‘’'“”\"]|[‘’'“”\"](?!\w)", "", text), re.I):
+            options.append((item.score + 0.3, item, named, "is", shorten(aside.group(1), limit=22).rstrip(".")))
+        elif re.search(rf"\b(?:called|known as|termed)\s(?:the\s|an?\s)?[‘'\"“]?{called}[’'\"”]?(?:[.,;:)]|$|\s(?:and|or|is|are|which|that|because|when)\b)", text, re.I):
+            options.append((item.score + 0.1, item, "", "", shorten(text, _asked_words(question), limit=26)))
+        elif labelled and (labelled.group(2)[0].isupper() or not re.search(r":\s", text[:len(labelled.group(1)) + 3])) and all(term.credit(frozenset(words(labelled.group(1)))) >= 0.8 for term in subject) and len(words(labelled.group(1))) <= len(subject):
+            options.append((item.score + 0.1, item, labelled.group(1).strip(), ":", shorten(labelled.group(2), limit=24)))
+    full = [option for option in options if option[3] and option[1].about >= 0.95 and re.match(r"(?:an?|the|any|one|when)\b", option[4])]
+    if full:  # the first time a document says what something is, it says it best
+        first = min(full, key=lambda option: (option[1].hit.document["ordinal"], option[1].hit.row["ordinal"], option[1].unit.start))
+        options = [(option[0] + 0.15 if option is first else option[0], *option[1:]) for option in options]
+    if spelled and not any(re.match(r"(?:an?|the)\b", option[4]) and option[3] for option in options):
+        options = []
+    if not options:
+        if spelled and _spell_out(named, spelled, ranked, reply):
+            return True
+        telling = next((item for item in ranked[:3] if item.covered >= SURE and item.about >= 0.95 and item.unit.kind != "row"), None)
+        if telling or not ranked or not all(_known(term, shelves) for term in subject) or question.kind != "define" or not (
+                asked and asked.wh == "what" and asked.verb in ("", "mean", "stand")):
+            return False
+        if _opens_on(subject, shelves, question, reply):
+            return True
+        best = ranked[0]
+        if best.unit.kind == "row" or best.covered < SURE or not (
+                NOISE.match(plain(best.unit.text)) or best.score < 0.75 or (len(named.split()) <= 3 and not re.search(r"\b(?:of|for|in|on|to)\b", named) and best.about < 0.95)):
+            return False
+        reply.add(f"The documents mention {_cased(named, best.hit.row['text'])}, but don't explain what it is.")
+        reply.add_more(f"{_shown(best.unit.text)} {reply.cite(best.hit, best.unit.start, best.unit.end)}")
+        return True
+    _, best, opening, verb, what = max(options, key=lambda option: option[0])
+    source = best.hit.row["text"]
+    if not verb:
+        said = _named(what, best.stands_for)
+        around = _around(best, shelves)
+        earlier = around[around.index(best.unit) - 1] if around.index(best.unit) else None
+        if _refers(said) and earlier and earlier.block == best.unit.block:
+            said = f"{shorten(plain(earlier.text), limit=24)} {said}"
+    elif verb == ":":
+        what = what[0].lower() + what[1:] if re.match(r"(?:The|A|An|In|When|Where)\b", what) else what
+        said = f"{sentence(_cased(named, source))[:-1]}: {what}" if not re.match(r"(?:the|a|an) \w+ (?:is|are|has|can)\b", what) else f"In {_cased(named, source)}, {what}"
+    else:
+        # In the question's own words where its article fits: "a lion", rather than the document's "the lion".
+        name = _cased(named, source) if re.match(r"an?\s", named, re.I) and verb.lower() in ("is", "was") else opening.split(",")[0] or named
+        if re.fullmatch(r"(?:the )?" + re.escape(named), name, re.I) and not re.match(r"the\s", named, re.I) and not name.lower().startswith("the "):
+            name = _cased(named, source) if name.islower() else name
+        if len(subject) == 1 and re.search(rf"\W{re.escape(subject[0].word.upper())}\)", plain(best.unit.text)) and not subject[0].credit(frozenset(words(name))) >= 0.95:
+            name = named.upper() if len(named) < 7 else named  # they asked about "DNA", so it's "DNA is…"
+        what = what[0].lower() + what[1:] if re.match(r"(?:[A-Z][a-z]+ing|You|They|We|Your|A|An|The|Any)\b", what) else what
+        what = f"when {what}" if re.match(r"(?:you|they|we|your)\b", what) else what
+        said = f"{sentence(name).rstrip('.')} {verb.lower()} **{what}**." if len(what) <= 70 else sentence(f"{name} {verb.lower()} {what}")
+    if not _faithful(said, best.hit.row["text"], question.text):
+        said = sentence(plain(best.unit.text))
+    reply.add(f"{said} {reply.cite(best.hit, best.unit.start, best.unit.end)}")
+    units = _around(best, shelves)
+    place = units.index(best.unit)
+    whole = _shown(best.unit.text)
+    if place + 1 < len(units) and units[place + 1].block == best.unit.block and len(whole) < 420:
+        whole += " " + _shown(units[place + 1].text)
+    reply.add_more(f"{whole} {reply.cite(best.hit, best.unit.start, best.unit.end)}")
     return True
 
 
@@ -539,55 +849,29 @@ def _section(subject: list[Term], hits: list[Hit], shelves: list[Shelf], reply: 
     if not best:
         return False
     part, hit = best
-    opening: list[Unit] = []
-    for unit in part:
-        if unit.kind != "sentence" or len(opening) == 3 or sum(len(other.text) for other in opening) > 320:
-            break
-        opening.append(unit)
+    opening = [unit for unit in part if unit.kind == "sentence"][:2] if part[0].kind == "sentence" else []
     group = next((unit for unit in part if unit.kind in ("row", "item", "line")), None)
     block = [unit for unit in part if group and unit.block == group.block]
-    if len(block) < 2:
-        block = []
+    owner = hit
+    if opening and opening[-1].text.rstrip().endswith(":") and len(block) < 2:  # what it introduces fell into the next passage
+        shelf = next(shelf for shelf in shelves if hit.document["id"] in shelf.documents)
+        after = next((row for row in shelf.rows if row["document_id"] == hit.document["id"] and row["ordinal"] == hit.row["ordinal"] + 1), None)
+        rest = units_of(shelf, after) if after else []
+        block = [unit for unit in rest if unit.block == rest[0].block and unit.kind in ("row", "item", "line")]
+        owner = Hit(after, hit.document) if after else hit
+    block = block if len(block) > 1 else []
     if not opening and not block:
         return False
-    if opening and opening[-1].text.rstrip().endswith(":"):
-        if not block:  # what it introduces fell into the next passage
-            shelf = next(shelf for shelf in shelves if hit.document["id"] in shelf.documents)
-            after = next((row for row in shelf.rows if row["document_id"] == hit.document["id"] and row["ordinal"] == hit.row["ordinal"] + 1), None)
-            rest = units_of(shelf, after) if after else []
-            rest = [unit for unit in rest if unit.block == rest[0].block and unit.kind in ("row", "item", "line")]
-            if len(rest) < 2:
-                return False
-            reply.add(f"{' '.join(_shown(unit.text) for unit in opening)} {reply.cite(hit, opening[0].start, opening[-1].end)}")
-            reply.add(_listing(rest, Hit(after, hit.document), reply))
-            return True
-        reply.add(f"{' '.join(_shown(unit.text) for unit in opening)} {reply.cite(hit, opening[0].start, block[-1].end)}")
-        reply.add(_listing(block, hit, None))
-        return True
     if opening:
-        paragraphs = [" ".join(_shown(unit.text) for unit in opening if unit.block == number) for number in dict.fromkeys(unit.block for unit in opening)]
-        reply.add("\n\n".join(paragraphs) + f" {reply.cite(hit, opening[0].start, opening[-1].end)}")
+        # Before a list, one sentence is enough: the one that leads into it, or the first.
+        told = [next((unit for unit in opening if unit.text.rstrip().endswith(":")), opening[0])] if block else opening
+        reply.add(" ".join(shorten(plain(unit.text), limit=26) for unit in told) + f" {reply.cite(hit, told[0].start, told[-1].end)}")
+        full = " ".join(_shown(unit.text) for unit in part if unit.kind == "sentence")[:900]
+        if len(full.split()) > 40:
+            reply.add_more(f"{full} {reply.cite(hit, opening[0].start, opening[-1].end)}")
     if block:
-        lead = block[0].lead
-        if lead and lead.endswith(":") and all(lead != unit.text for unit in opening):
-            reply.add(_shown(lead))
-        reply.add(_listing(block, hit, reply))
+        reply.add(f"{_listing(block, None)}{chr(10) * 2 if block[0].kind == 'row' else ' '}{reply.cite(owner, block[0].start, block[-1].end)}")
     return True
-
-
-def _with_facts(hits: list[Hit], question: Question, shelves: list[Shelf]) -> list[Hit]:
-    """Adds fact boxes with an entry for exactly what is asked. They are dense, so an ordinary search ranks them low."""
-    have = {hit.row["id"] for hit in hits}
-    terms = [term for term in question.terms if term.weight >= 0.3]
-    for shelf in shelves:
-        if shelf.facts is None:
-            shelf.facts = [(frozenset(words(plain(unit.cells[0]))), row) for row in shelf.rows if "|" in row["text"]
-                           for unit in units_of(shelf, row) if unit.kind == "row" and not unit.header and len(unit.cells) > 1 and any(unit.cells[1:])]
-        for key, row in shelf.facts:
-            if row["id"] not in have and key and all(any(term.credit(frozenset((word,))) >= 0.7 for term in terms) for word in key):
-                have.add(row["id"])
-                hits.append(Hit(row, shelf.documents[row["document_id"]], 0.0))
-    return hits
 
 
 _AUTHOR = re.compile(r"(?i)^\W*(?:authors?|written by|by|prepared by)\b\s*:?\W*(\S.{2,})")
@@ -610,7 +894,7 @@ def _byline(question: Question, subject: list[Term], shelves: list[Shelf], reply
         if count > 14 or not shown:
             continue
         labelled = _AUTHOR.match(plain(shown))
-        wanted = re.search(_SHAPES["contact"], shown) if question.wants[:1] == ("contact",) else None
+        wanted = re.search(SHAPES["contact"], shown) if question.wants[:1] == ("contact",) else None
         # A line of nothing but names, below the title.
         people = re.sub(r"\S+@\S+|(?:https?://|www\.)\S+", "", plain(shown)).strip()
         named = count and re.fullmatch(r"(?:[A-Z][\w'’.-]+(?:\s[A-Z][\w'’.-]*){1,3}[\d*†‡∗,\s]*(?:and\s|&\s)?)+", people) and not (
@@ -619,127 +903,73 @@ def _byline(question: Question, subject: list[Term], shelves: list[Shelf], reply
             text = wanted.group() if wanted else labelled.group(1) if labelled else people
             reply.add(f"**{text.strip(' *,')}** {reply.cite(hit, start, start + len(line))}")
             return True
+    if question.wants[:1] == ("person",):
+        for row in shelf.rows:
+            signed = re.search(r"Author(?:['’]s|s['’]?)? Address(?:es)?:?\s*\n+\s*([A-Z][\w.'’-]+(?: [A-Z][\w.'’-]+){1,3})", row["text"])
+            if signed and row["document_id"] == hit.document["id"]:
+                reply.add(f"**{signed.group(1)}** {reply.cite(Hit(row, hit.document), *signed.span(1))}")
+                return True
     return False
 
 
-def _enough(best: Found, question: Question, shelves: list[Shelf]) -> bool:
-    # "How much…" is only answered by an amount, however well a sentence matches otherwise.
-    if question.wants[:1] in _STRICT and not best.fits:
-        return False
-    if best.covered >= SURE:
-        return True
-    # Something named in the question that these documents never mention can't be answered by a near miss.
-    if any(term.name and not _known(term, shelves) for term in question.terms):
-        return False
-    return best.covered >= SURE - (0.12 if best.fits else 0.05)
+# ── Lists ───────────────────────────────────────────────────────────────
+
+def _around(item: Found, shelves: list[Shelf]) -> list[Unit]:
+    return units_of(next(shelf for shelf in shelves if item.hit.document["id"] in shelf.documents), item.hit.row)
 
 
-def _known(term: Term, shelves: list[Shelf]) -> bool:
-    return any(form in shelf.postings for shelf in shelves for form, value in term.forms.items() if value >= 0.7) or any(
-        all(form in shelf.postings for form in phrase) for shelf in shelves for phrase, _ in term.phrases)
+def _what_follows(unit: Unit, units: list[Unit], hit: Hit, shelves: list[Shelf]) -> tuple[list[Unit], Hit]:
+    """A sentence that ends in a colon is only half an answer without what comes after it, even in the next passage."""
+    place = units.index(unit)
+    if not unit.text.rstrip().endswith(":"):
+        return [], hit
+    if place + 1 < len(units):
+        block = [other for other in units[place + 1:] if other.block == units[place + 1].block]
+        return (block if block[0].kind != "code" else []), hit
+    shelf = next(shelf for shelf in shelves if hit.document["id"] in shelf.documents)
+    after = next((row for row in shelf.rows if row["document_id"] == hit.document["id"] and row["ordinal"] == hit.row["ordinal"] + 1), None)
+    rest = units_of(shelf, after) if after else []
+    block = [other for other in rest if other.block == rest[0].block and other.kind in ("item", "line", "row")]
+    return block, Hit(after, hit.document) if block else hit
 
 
-def _bold(text: str, span: tuple[int, int] | None) -> str:
-    if not span or "**" in text or "`" in text:
-        return text
-    a, b = span
-    while a < b and text[a] in " ,;:":
-        a += 1
-    while b > a and text[b - 1] in " ,;:.":
-        b -= 1
-    if (b < len(text) and text[b].isalnum() and text[b - 1].isalnum()) or b - a < 1 or b - a > 64 or b - a > len(text) * 0.85 or text[:a].count("[") > text[:a].count("]"):
-        return text
-    return f"{text[:a]}**{text[a:b]}**{text[b:]}"
+def _entry(text: str, wanted: frozenset[str], limit: int) -> str:
+    """"Supervised learning: The computer is presented with…" keeps its name and a short explanation."""
+    text = plain(text)
+    if len(text.split()) <= 6 and len(bare(text).split()) < 2:
+        return text  # the brackets are the whole point: "b (single lowercase letter)"
+    match = re.match(r"([^:.]{2,60}?)(?::| –| —)\s+(\S.*)", text)
+    if match and match.group(1).count("(") == match.group(1).count(")") and len(match.group(1).split()) <= 8 and not re.search(r"https?$", match.group(1)):
+        first = re.split(r"(?<=[a-z)][.!?])\s+(?=[A-Z])", match.group(2))[0]
+        return f"**{match.group(1).strip()}**: {shorten(first, wanted, limit=limit)}"
+    first = re.split(r"(?<=[a-z)][.!?])\s+(?=[A-Z])", text)[0]
+    short = shorten(first, wanted, limit=limit + 4)
+    return short.rstrip(".") if len(short.split()) < 9 and not first.rstrip().endswith(".") else short
 
 
-def _shown(text: str) -> str:
-    """Safe to show inside an answer: no headings, no bracketed numbers that look like our own citations."""
-    text = re.sub(r"\[(\d{1,3})\](?!\()", r"(\1)", text)
-    return re.sub(r"\s+", " ", re.sub(r"^#+\s*", "", text)).strip()
-
-
-def _opened(text: str) -> str:
-    """A list entry shown on its own starts like a sentence."""
-    return text[:1].upper() + text[1:] if re.match(r"[a-z]+[\s,]", text) else text
-
-
-_CONTINUES = re.compile(r"^(?:however|but|unless|except|otherwise|if|this|these|that|they|it|also|and|or|for example|in addition|then|after that|you will|"
-                        r"you must|only|note)\b", re.I)
-
-
-def _write_sentences(best: Found, question: Question, ranked: list[Found], shelves: list[Shelf], reply: Reply) -> None:
-    units = _around(best, shelves)
-    place = units.index(best.unit)
-    first = last = place
-    roomy = question.kind in ("how", "why", "define", "fact") and not question.among  # the next sentence may be the next answer
-    # The heading is the question: its section, from the top, is the answer.
-    subject = [term for term in question.terms if term.weight >= 0.5]
-    under = sum(term.credit(best.unit.heading) for term in subject) / len(subject) if subject else 0
-    if under >= 0.8 and not best.fits and question.kind != "define":
-        while first > 0 and units[first - 1].heading == best.unit.heading and units[first - 1].kind == "sentence" and place - first < 3:
-            first -= 1
-    # "This is called…" makes no sense without the sentence before it.
-    while first > 0 and place - first < 2 and units[first - 1].block == units[first].block and _REFERS.match(units[first].text):
-        first -= 1
-    length = sum(len(unit.text) for unit in units[first:last + 1])
-    if best.asked:  # the document answers this very question: give its whole answer
-        while first > 0 and units[first - 1].lead == best.unit.lead and not units[first - 1].is_question and best.unit.lead:
-            first -= 1
-        while last + 1 < len(units) and units[last + 1].lead == best.unit.lead and not units[last + 1].is_question and units[
-                last + 1].kind in ("sentence", "item", "line") and sum(len(unit.text) for unit in units[first:last + 2]) < 700:
-            last += 1
-        roomy = False
-    while last + 1 < len(units) and roomy:
-        following = units[last + 1]
-        if following.kind not in ("sentence",) or following.heading != best.unit.heading or following.is_question:
-            break
-        joined = following.block == units[last].block
-        needed = _CONTINUES.match(following.text) and joined
-        related = sum(term.credit(following.words) for term in subject) >= 0.7
-        brief = length < (240 if question.kind in ("how", "why") or under >= 0.8 else 110) and (under >= 0.8 or (joined and related))
-        if not (needed or brief) or length + len(following.text) > 620 or last - first >= 4:
-            break
-        last += 1
-        length += len(following.text)
-    said = ""
-    for index in range(first, last + 1):
-        unit = units[index]
-        if not re.search(r"[^\W\d_]", unit.text):
-            continue  # a number standing on its own
-        shown = _shown(_bold(unit.text, best.span) if index == place else unit.text)
-        gap = "" if not said else "\n" if unit.kind == "item" and units[index - 1].kind == "item" else " " if unit.block == units[index - 1].block else "\n\n"
-        said += gap + (f"- {shown}" if unit.kind == "item" and last > first else shown)
-    if first == place and best.unit.kind in ("line", "item") and len(best.unit.order) < 9 and best.unit.lead and best.unit.lead.endswith(":"):
-        said = f"{_shown(best.unit.lead).rstrip(':')}: {said}"
-    # Words that only tie the sentence to the one before it.
-    tied = re.match(r"(?:for example|however|also|in addition|additionally|but|so|and|therefore|as a result|moreover|furthermore),?\s+(?=\w)", said, re.I)
-    if tied:
-        said = said[tied.end()].upper() + said[tied.end() + 1:]
-    # A sentence that ends in a colon is only half an answer without what comes after it.
-    block = [unit for unit in units[last + 1:] if unit.block == units[last + 1].block] if last + 1 < len(units) else []
-    listed = units[last].text.rstrip().endswith(":") and block and block[0].kind != "code"
-    reply.add(f"{_opened(said)} {reply.cite(best.hit, units[first].start, (block[-1] if listed else units[last]).end)}")
-    if listed:
-        reply.add(_listing(block, best.hit, None))
-    _add_support(best, question, ranked, shelves, reply, {id(unit) for unit in units[first:last + 1]})
-
-
-def _listing(block: list[Unit], hit: Hit, reply: Reply | None, marks: dict[int, tuple[int, int]] | None = None) -> str:
-    """The entries of a list or table. `reply` is left out when the line above already says where it came from."""
-    mark = f" {reply.cite(hit, block[0].start, block[-1].end)}" if reply else ""
-    shown = block[:LONGEST_LIST]
+def _listing(block: list[Unit], question: Question | None) -> str:
+    """The entries of a list, each cut to its point, or a table."""
+    block = _numbered(block)
     if block[0].kind == "row":
-        return _markdown_table(block[0].header, [unit.cells for unit in shown]) + (f"\n\n{mark.strip()}" if mark else "")
-    lines = [f"{f'{i}.' if block[0].numbered else '-'} {_shown(_bold(unit.text, (marks or {}).get(id(unit))))}" for i, unit in enumerate(shown, 1)]
-    lines[-1] += mark
-    if len(block) > len(shown):
-        lines.append(f"- and {len(block) - len(shown)} more in the document")
+        return _markdown_table(block[0].header, [unit.cells for unit in block[:12]])
+    steps = block[0].numbered
+    entries = [unit for unit in block if re.search(r"[^\W\d_]", unit.text)]
+    longest = 12 if steps else LONGEST_LIST
+    wanted = _asked_words(question) if question else frozenset()
+    said = [_shown(_entry(unit.text, wanted, 14)) for unit in entries[:longest]]
+    names = [plain(unit.text).split()[0] for unit in entries[:longest]]
+    if any(re.search(r"\w_\w|^[a-z]+[A-Z]", name) for name in names):  # "lower_case, mixedCase": names in code keep the capitals they have
+        said = [plain(unit.text)[0] + line[1:] if line[:1].isalpha() else line for unit, line in zip(entries, said, strict=False)]
+    else:
+        said = [re.sub(r"^(\**)([a-z])(?![A-Z])", lambda match: match.group(1) + match.group(2).upper(), line) for line in said]
+    lines = [f"{f'{i}.' if steps else '-'} {line}" for i, line in enumerate(said, 1)]
+    if len(entries) > longest:
+        lines.append(f"- and {len(entries) - longest} more")
     return "\n".join(lines)
 
 
 def _write_list(best: Found | None, question: Question, hits: list[Hit], shelves: list[Shelf], reply: Reply) -> bool:
     """Shows a whole list when the question is about the list rather than one entry in it."""
-    marks = {id(best.unit): best.span} if best and best.span else None
     if question.kind != "list":
         if not best:
             return False
@@ -749,16 +979,24 @@ def _write_list(best: Found | None, question: Question, hits: list[Hit], shelves
         block = [unit for unit in units if unit.block == (units[at + 1] if introduces else best.unit).block]
         if len(block) < 2 or block[0].kind not in ("item", "line"):
             return False
+        # Several entries each give a figure, one for every case: "£1,570 in London", "£1,203 outside London".
+        kind = SHAPES.get(question.wants[0]) if question.wants and best.fits else None
+        def about(unit: Unit) -> set[str]:
+            return {term.word for term in question.terms if term.weight >= 0.5 and term.credit(unit.words) >= 0.8}
+        alike = all(about(unit) == about(best.unit) for unit in block)
+        if kind and best.unit.kind == "item" and not introduces and alike and sum(bool(kind.search(plain(unit.text))) for unit in block) > 1 and len(block) <= 6 and best.own < 0.9:
+            _show_list(block, best.hit, question, reply)
+            return True
         # The entry matched only through its lead-in, so the lead-in's whole list is the answer.
-        through_lead = best.own < 0.5 * best.covered and not best.fits
+        through_lead = best.own < 0.5 * best.covered and not best.fits and question.kind != "define"
         if not (introduces or (question.kind == "how" and block[0].numbered) or through_lead):
             return False
-        _show_list(block, best.hit, reply, marks)
+        _show_list(block, best.hit, question, reply)
         return True
 
     subject = [(term, term.weight * value) for term, value in zip(question.terms, rarities(shelves, question.terms), strict=True)]
     whole = sum(weight for _, weight in subject) or 1
-    focus = _counted(question.unit) if question.unit else set()
+    focus = counted(question.unit) if question.unit else set()
     chosen, value = None, 0.0
     for hit in hits:
         shelf = next(shelf for shelf in shelves if hit.document["id"] in shelf.documents)
@@ -781,47 +1019,43 @@ def _write_list(best: Found | None, question: Question, hits: list[Hit], shelves
             fit += 0.25 * bool(first.numbered and focus & {"step", "procedure", "process", "method"})
             fit += 0.2 * sum(bool(unit.words & focus) for unit in block) / len(block)  # "Foundation Level", "Diploma Level"…
             counts = {word for word in re.findall(r"\w+", first.lead.lower()) if word in (_COUNTS.get(len(block)), str(len(block)))}
-            fit += (0.14 if counts else 0.1 if first.lead.endswith(":") else 0) + 0.04 * (first.kind == "item") - 0.3 * bool(_NOISE.match(first.text))
+            fit += (0.14 if counts else 0.1 if first.lead.endswith(":") else 0) + 0.04 * (first.kind == "item")
+            if question.unit and re.fullmatch(r"types?|kinds?|sorts?|categories|forms|stages|levels|parts", question.unit) and first.lead:
+                # "The material thrown out is of three types" isn't a list of types of volcano.
+                opening = frozenset(words(subject_of(first.lead)[0]))
+                named = [term for term, _ in subject if term.weight >= 0.5 and not term.type_word]
+                if opening and named and not any(term.credit(opening | frozenset(words(first.lead.split(" of ")[-1])) if " of " in first.lead else opening) >= 0.8 for term in named):
+                    fit -= 0.35
+            if turned_away(first.lead, question.text):
+                fit -= 0.35
+            if re.search(r"\bwhat (?:to|should|do|can)\b.*\bdo\b", question.text, re.I) and re.match(r"what (?:to|you should) do\b", first.section, re.I):
+                fit += 0.3
             if fit > value + 0.001:
                 chosen, value = (block, hit), fit
     if not chosen or value < max(0.6, best.covered - 0.3 if best else 0):
         return False
-    _show_list(*chosen, reply, marks)
+    _show_list(chosen[0], chosen[1], question, reply)
     return True
 
 
-def _around(item: Found, shelves: list[Shelf]) -> list[Unit]:
-    return units_of(next(shelf for shelf in shelves if item.hit.document["id"] in shelf.documents), item.hit.row)
+def _numbered(block: list[Unit]) -> list[Unit]:
+    """Numbered steps end where the numbers do. In a PDF the next paragraph can look like part of the list."""
+    if not block or not block[0].numbered:
+        return block
+    return block[:next((place for place, unit in enumerate(block) if not unit.numbered), len(block))]
 
 
-def _show_list(block: list[Unit], hit: Hit, reply: Reply, marks: dict[int, tuple[int, int]] | None = None) -> None:
+def _show_list(block: list[Unit], hit: Hit, question: Question, reply: Reply) -> None:
+    block = _numbered(block)
     first = block[0]
-    if first.lead and not first.lead.endswith("?") and first.lead_start >= 0 and (first.lead.endswith(":") or len(first.lead) < 220):
-        reply.add(f"{_shown(first.lead)} {reply.cite(hit, first.lead_start, block[-1].end)}")
-        return reply.add(_listing(block, hit, None, marks))
-    reply.add(_listing(block, hit, reply, marks))
-
-
-def _add_support(best: Found, question: Question, ranked: list[Found], shelves: list[Shelf], reply: Reply, used: set[int]) -> None:
-    """Another sentence or two, only when they answer the question about as well and say something new."""
-    exact = bool(question.wants) and best.fits
-    said, added = set(best.unit.words), 0
-    for item in ranked[1:25]:
-        if added == (1 if exact else 2) or item.score < best.score * (0.93 if exact else 0.86) or item.covered < SURE or best.asked:
-            break
-        unit = item.unit
-        if id(unit) in used or unit.kind == "code" or unit.text.endswith(":") or (exact and not item.fits):
-            continue
-        if unit.kind == "row":
-            if exact:
-                _write_row(item, question, ranked[:1], shelves, reply)
-                added += 1
-            continue
-        if len(unit.order) < 5 or len(unit.words & said) > 0.72 * len(unit.words):
-            continue
-        reply.add(f"{_opened(_shown(_bold(unit.text, item.span)))} {reply.cite(item.hit, unit.start, unit.end)}")
-        said |= unit.words
-        added += 1
+    start = first.start
+    if first.lead and not first.lead.endswith("?") and first.lead_start >= 0 and len(first.lead) < 320:
+        start = first.lead_start
+        lead = shorten(plain(first.lead).rstrip(":"), _asked_words(question), limit=22).rstrip(".")
+        reply.add(f"{lead}: {reply.cite(hit, start, block[-1].end)}")
+        reply.add(_listing(block, question))
+        return
+    reply.add(f"{_listing(block, question)} {reply.cite(hit, start, block[-1].end)}")
 
 
 # ── Tables ──────────────────────────────────────────────────────────────
@@ -867,47 +1101,119 @@ def _whole_table(unit: Unit, hit: Hit, shelves: list[Shelf]) -> list[tuple[Unit,
     return rows
 
 
-def _write_row(best: Found, question: Question, ranked: list[Found], shelves: list[Shelf], reply: Reply) -> None:
+_NOUNISH = re.compile(r"(?!(?:born|died|known for|founded|opened|established|launched|named|released|written|directed)\b)(?!.*\b(?:is|are|was|were|how|what|when|who|required|do|does)\b).{2,60}$", re.I)
+
+
+def _told_in(cell: str, question: Question, asked: Asked | None, identity: str) -> str:
+    """The count in a long table cell, taken from the words after the verb that was asked about."""
+    counting = "|".join(re.escape(word) for word in {question.unit, question.unit.rstrip("s")})
+    counts = list(re.finditer(rf"\b\d[\d,]*\s(?:[\w-]+\s){{0,2}}(?:{counting})\b", cell, re.I))
+    if not counts:
+        return shorten(cell, limit=26)
+    verb = next((match.end() for match in re.finditer(r"[\w'’-]+", cell) if asked and asked.verb and match.group().lower().startswith(asked.verb.lower())), -1)
+    if verb < 0 and len({match.group() for match in counts}) > 1:
+        return f"{identity}: {shorten(cell, limit=30)}"
+    after = [match for match in counts if match.start() > verb] or counts
+    return f"{identity}: **{after[0].group()}**."
+
+
+def _write_row(best: Found, question: Question, asked: Asked | None, ranked: list[Found], shelves: list[Shelf], reply: Reply) -> bool:
     unit = best.unit
     cells, header = unit.cells, unit.header
     filled = [i for i, cell in enumerate(cells) if cell]
     mark = reply.cite(best.hit, unit.start, unit.end)
+    source = best.hit.row["text"]
     # Columns that pick out this row ("Lisbon") rather than hold its answer.
     keys = {i for i in filled if any(term.weight >= 0.5 and term.credit(frozenset(words(plain(cells[i])))) >= 0.55 for term in question.terms)}
+
+    def tell(label: str, identity: str, cell: str) -> str:
+        """The cell as a sentence: the question turned round, or "The hotel limit for Oslo is 190 euros."."""
+        people = [label for label in re.findall(r"\[([^\]]+)\]\(", cell) if re.fullmatch(r"[A-Z][\w'’.-]+(?: [A-Z][\w'’.-]+)+", label)]
+        if question.wants[:1] == ("person",) and asked and people:
+            return _cased(state(asked, " and ".join(people[:3]), "person") or f"**{' and '.join(people[:3])}**", source)
+        if re.fullmatch(r"\s*\[[^\]]+\]\([^)]*\)(?:\s+\[[^\]]+\]\([^)]*\))+\s*", cell):
+            cell = ", ".join(re.findall(r"\[([^\]]+)\]\(", cell))  # one link after another: "Hindi, English"
+        cell = re.sub(r"\s*\d{1,3}°\d.*$", "", plain(cell)).strip()  # map coordinates
+        probe = Unit("sentence", 0, len(cell), cell, frozenset(words(cell)), tuple(words(cell)), 0)
+        span = answer_span(probe, question, cell) if question.wants else None
+        value, want = (cell[span[0]:span[1]].strip(" ,"), span[2]) if span else (cell, "")
+        if len(cell.split()) <= 6 and want not in ("date", "person", "name", "measure", "number") and not (set(words(cell)) & _asked_words(question)):
+            value = cell
+        if want == "number" and question.unit and not re.match(r"\W*\d", cell):
+            value = cell
+            if len(cell.split()) > 8:  # "Watch on 2 supported devices at a time": told as it stands, never as a sentence of ours
+                return _told_in(cell, question, asked, identity)
+        value = shorten(value, limit=20).rstrip(".") if len(value.split()) > 16 else value
+        if asked and asked.wh == "where" and asked.aux in ("is", "are") and not asked.verb and len(cell) < 90 and not re.match(r"(?:in|at|on|near)\b", cell, re.I):
+            value, want = f"in {cell}", "place"  # Location: Agra
+        elif asked and asked.wh == "where" and (after := re.search(r"(?:\b\d{4}\b|\(aged \d+\))\s*(?:\([^)]*\)\s*)?([A-Z].{2,80})$", cell)):
+            value, want = f"in {after.group(1).strip()}", "place"  # "7 November 1867 Warsaw, Poland"
+        label = plain(label).strip(" :")
+        if re.fullmatch(r"(?:\w+ed|built|written|made|sung|drawn) by", label, re.I) and asked:  # "Designed by"
+            thing = asked.rest or asked.subject or plain(best.hit.document["title"]).split(" - ")[0]
+            return sentence(f"{thing} {'were' if is_plural(thing) else 'was'} {label.lower()} **{value}**")
+        said = state(asked, value, want) if asked else None
+        if said:
+            return _cased(said, source)
+        if re.fullmatch(r"\w+ed|built|made|written", label, re.I) and asked and (thing := asked.subject or asked.rest):  # "Invented: 19th century"
+            joined = f" in the **{value}**" if re.match(r"\d+(?:st|nd|rd|th) century", value) else f": **{value}**"
+            return sentence(f"{thing} {'were' if is_plural(thing) else 'was'} {label.lower()}{joined}")
+        if re.match(r"(?:how|what|when|where|why|who)\b", label, re.I):
+            return shorten(cell, limit=26)
+        if _NOUNISH.match(label) and len(value) < 90:
+            lower = " ".join(word if re.search(r"[A-Z].*[A-Z]|\d", word) else word.lower() for word in label.split())
+            verb = "are" if is_plural(label) else "is"
+            return sentence(f"the {lower}{f' for {identity}' if identity else ''} {verb} **{value}**")
+        return f"{label}{f' for {identity}' if identity else ''}: **{value}**" if len(value) < 90 else f"{label}{f' for {identity}' if identity else ''}: {value}"
+
     if question.kind == "list" and header:
         column, value = _column(question, header, shelves)
         rows = [other for other, _ in _whole_table(unit, best.hit, shelves)]
         about_row = any(term.weight == 1 and term.credit(frozenset(words(plain(cells[0])))) for term in question.terms)
         if column >= 0 and not about_row and len(rows) > 1:
-            entries = list(dict.fromkeys(_shown(row.cells[column]) for row in rows if column < len(row.cells) and row.cells[column]))
-            reply.add(f"{_shown(header[column])}:")
-            reply.add("\n".join(f"- {entry}" for entry in entries[:LONGEST_LIST]) + f" {mark}")
-            return
+            entries = list(dict.fromkeys(plain(row.cells[column]) for row in rows if column < len(row.cells) and row.cells[column]))
+            reply.add("\n".join(f"- {entry}" for entry in entries[:12]) + f" {mark}")
+            return True
+    if not header and len(filled) == 2 and "(" in plain(cells[0]):  # "GDP (PPP)" and "GDP (nominal)" are different figures
+        whose = bare(plain(cells[0]))
+        alike = [item for item in ranked[:14] if item.unit.kind == "row" and item.hit is best.hit and bare(plain(item.unit.cells[0])) == whose and len(item.unit.cells) > 1]
+        if len(alike) > 1:
+            reply.add("\n".join(f"- {plain(item.unit.cells[0])}: **{bare(plain(item.unit.cells[1]))}**" for item in alike[:4]) + f" {mark}")
+            return True
     if not header and len(filled) == 2:
-        reply.add(f"{_shown(cells[filled[0]]).rstrip(':')}: **{_shown(cells[filled[1]]).replace('**', '')}** {mark}")
-        return
+        reply.add(f"{tell(cells[filled[0]], '', cells[filled[1]])} {mark}")
+        return True
     name = next((i for i in sorted(keys)), filled[0])
+    if header and asked and re.match(r"how (?:big|large|heavy)", asked.wh):  # length and weight, for each column
+        sizes = [other for other, _ in _whole_table(unit, best.hit, shelves) if re.search(r"\b(?:length|weight|height|size|mass|long|tall|width)\b", plain(other.cells[0]), re.I)]
+        if sizes:
+            reply.add(_markdown_table(header, [other.cells for other in sizes[:4]]) + f"\n\n{mark}")
+            return True
     if header:
         column, value = _column(question, header, shelves, keys if len(keys) < len(filled) else set())
         named = value / (sum(term.weight * rarity(shelves, term) for term in question.terms) or 1)
         fitting = [i for i in filled if i not in keys and question.wants and any(
-            want in _SHAPES and _SHAPES[want].search(cells[i]) for want in question.wants[:2])]
+            want in SHAPES and SHAPES[want].search(cells[i]) for want in question.wants[:2])]
+        fitting = [i for i in filled if i != name] if len(filled) == 2 and question.unit and question.wants[:1] == ("number",) else fitting
         if (column < 0 or named < 0.12 or (fitting and column not in fitting)) and len(fitting) == 1:
             column, named = fitting[0], 1.0
         if column >= 0 and named >= 0.12 and column < len(cells) and cells[column]:
-            label = _shown(header[column])
-            value_text = _shown(cells[column]).replace("**", "")
-            identity = _shown(cells[name]) if name != column else _shown(cells[filled[0]])
-            reply.add(f"{label} for {identity}: **{value_text}** {mark}")
+            identity = plain(cells[name]) if name != column else plain(cells[filled[0]])
+            if question.wants[:1] in (("number",), ("measure",), ("money",), ("percent",)) and not re.search(r"\d", re.sub(r"\([^)]*\)", "", plain(cells[column]))):
+                return False  # an amount was asked for, and this entry holds none
+            reply.add(f"{tell(header[column], identity, cells[column])} {mark}")
             alike = [item for item in ranked[1:12] if item.unit.kind == "row" and item.unit.block == unit.block and item.hit is best.hit
                      and item.score > best.score - 0.03 and column < len(item.unit.cells) and item.unit.cells[column]]
-            for item in alike[:4]:
-                reply.add(f"{label} for {_shown(item.unit.cells[name])}: **{_shown(item.unit.cells[column]).replace('**', '')}** "
-                          f"{reply.cite(item.hit, item.unit.start, item.unit.end)}")
-            return
+            for item in alike[:3]:
+                reply.add_more(f"{plain(header[column])} for {plain(item.unit.cells[name])}: {plain(item.unit.cells[column])} "
+                               f"{reply.cite(item.hit, item.unit.start, item.unit.end)}")
+            return True
+    if question.wants[:1] in (("person",), ("date",), ("place",)) or (question.wants and not best.fits):
+        return False  # a table with no column for what was asked
     same = [item.unit for item in ranked[:12] if item.unit.kind == "row" and item.unit.block == unit.block and item.hit is best.hit
             and item.score > best.score - 0.06]
     reply.add(_markdown_table(header or [""] * len(cells), [row.cells for row in same[:5]]) + f"\n\n{mark}")
+    return True
 
 
 def _figure(cell: str) -> float | None:
@@ -929,43 +1235,72 @@ def _extreme(question: Question, shelves: list[Shelf], ranked: list[Found], repl
         if column < 0 or value < 0.5 or len(rows) < 2:
             continue
         valued = [(figure, row, hit) for row, hit in rows if column < len(row.cells) and (figure := _figure(row.cells[column])) is not None]
-        figure, row, hit = (max if question.extreme > 0 else min)(valued, key=lambda entry: entry[0])
-        tied = [_shown(other.cells[0]) for value, other, _ in valued if value == figure]
-        word = "highest" if question.extreme > 0 else "lowest"
-        reply.add(f"**{' and '.join(tied[:4])}**, with the {word} {_lower(header[column])} of the {len(valued)} listed: "
-                  f"{_shown(row.cells[column])} {reply.cite(hit, row.start, row.end)}")
+        _, row, hit = (max if question.extreme > 0 else min)(valued, key=lambda entry: entry[0])
+        top = _figure(row.cells[column])
+        tied = [plain(other.cells[0]) for value, other, _ in valued if value == top]
+        label = plain(header[column])
+        label = label if re.match(r"[A-Z]{2}|\W", label) else label[:1].lower() + label[1:]
+        reply.add(f"**{' and '.join(tied[:4])}** {'has' if len(tied) == 1 else 'have'} the {'highest' if question.extreme > 0 else 'lowest'} {label}: "
+                  f"{plain(row.cells[column])}. {reply.cite(hit, row.start, row.end)}")
+        ordered = sorted(valued, key=lambda entry: -entry[0] * question.extreme)
+        reply.add_more(_markdown_table([header[0], header[column]], [[other.cells[0], other.cells[column]] for _, other, _ in ordered[:10]]))
+        return True
+    return _extreme_entry(question, shelves, ranked, reply)
+
+
+def _extreme_entry(question: Question, shelves: list[Shelf], ranked: list[Found], reply: Reply) -> bool:
+    """The same for a plain list: "Mobile: ₹149/month", "Basic: ₹199/month"."""
+    kind = SHAPES.get((question.wants or ("money",))[0])
+    for item in ranked[:30]:
+        if item.unit.kind not in ("item", "line") or not kind:
+            continue
+        block = [unit for unit in _around(item, shelves) if unit.block == item.unit.block]
+        entries = []
+        for unit in block:
+            match = re.match(r"([^:]{2,50}?)\s*(?::|–|-)\s+(.+)", plain(unit.text))
+            amount = kind.search(match.group(2)) if match else None
+            if amount and _figure(amount.group()) is not None:
+                entries.append((_figure(amount.group()), match.group(1), match.group(2), unit))
+        if len(entries) < 2 or len(entries) < len(block) * 0.7:
+            continue
+        _, name, value, unit = (max if question.extreme > 0 else min)(entries, key=lambda entry: entry[0])
+        reply.add(f"**{name}** is the {'highest' if question.extreme > 0 else 'lowest'}, at {value.rstrip('.')}. {reply.cite(item.hit, unit.start, unit.end)}")
+        reply.add_more("\n".join(f"- {name}: {value}" for _, name, value, _ in entries))
         return True
     return False
 
 
-def _lower(name: str) -> str:
-    name = _shown(name)
-    return name if re.match(r"[A-Z]{2}|\W", name) else name[:1].lower() + name[1:]
-
+# ── Comparing ───────────────────────────────────────────────────────────
 
 def _compare(question: Question, shelves: list[Shelf], reply: Reply) -> bool:
-    """Each side on its own line, from the same place in the documents where possible."""
+    """A line for each side, from the same place in the documents where possible."""
     side_words = [frozenset(words(side)) for side in question.sides]
     shared = [term for term in question.terms if term.weight == 1 and not any(term.credit(side) for side in side_words)]
-    lines = []
+    lines, more = [], []
     for side in question.sides:
-        made = read_question(side)[0]
+        made = read_question(f"what is {side}" if not shared else side)[0]
         made.terms += [Term(term.word, 0.8, term.forms, term.phrases, term.name) for term in shared]
-        prepare(shelves, made.terms)
-        made.kind = "fact" if shared else "define"
-        ranked = _candidates(made, shelves, find(shelves, made.terms))
-        names = [term for term in made.terms if term.weight == 1]
-        best = next((item for item in ranked if item.covered >= SURE and all(
-            term.credit(item.unit.words | item.unit.heading | item.unit.lead_words) >= 0.5 for term in names)), None)
-        if not best:
-            return False
         part = Reply(citations=reply.citations)
-        if best.unit.kind == "row":
-            _write_row(best, made, ranked, shelves, part)
-        else:
-            _write_sentences(best, made, ranked[:1], shelves, part)
-        lines.append(f"**{side[:1].upper() + side[1:]}**\n\n{part.text}")
-    reply.add("\n\n".join(lines))
+        ranked, _, _, asked = look(made, shelves)
+        names = [term for term in made.terms if term.weight == 1 and term not in shared]
+        fair = [item for item in ranked if item.covered >= SURE and all(
+            term.credit(item.unit.words | item.unit.heading | item.unit.lead_words) >= 0.5 for term in names)]
+        if not fair:
+            return False
+        if shared or not _define(made, asked, ranked, shelves, part):
+            made.kind = "fact"
+            if fair[0].unit.kind == "row":
+                _write_row(fair[0], made, None, fair, shelves, part)
+            else:
+                _write_sentence(fair[0], made, None, fair[:1], shelves, part)
+        if not part.parts:
+            return False
+        said = re.sub(rf"^(?:In\s)?(?:an?\s|the\s)?{re.escape(side)}(?::|,)\s*", "", part.parts[0].replace("**", ""), flags=re.I)
+        lines.append(f"- **{side[:1].upper() + side[1:]}**: {said[:1].upper() + said[1:]}")
+        more += part.more[:1]
+    reply.add("\n".join(lines))
+    for text in more:
+        reply.add_more(text)
     return True
 
 
@@ -973,19 +1308,15 @@ def _compare(question: Question, shelves: list[Shelf], reply: Reply) -> bool:
 
 def _not_found(question: Question, shelves: list[Shelf], reply: Reply) -> None:
     reply.found = False
-    absent = [term.word for term in question.terms if term.weight == 1 and not _known(term, shelves)]
-    text = "These documents don't say."
-    if absent:
-        named = " or ".join(f"“{word}”" for word in absent[:3])
-        text = f"These documents don't say. Nothing in them mentions {named}."
-    reply.add(text)
+    absent = [term.word for term in question.terms if term.weight == 1 and not term.implied and not _known(term, shelves)]
+    named = " or ".join(f"“{word}”" for word in absent[:2])
+    reply.add(f"The documents don't say.{f' Nothing in them mentions {named}.' if named else ''}")
     known = [term for term in question.terms if term.word not in absent]
-    if not known or not any(term.weight == 1 for term in known):
+    if not any(term.weight == 1 for term in known):
         return
     near = Question(question.text, "fact", (), known)
-    ranked = [item for item in _candidates(near, shelves, find(shelves, known)) if item.unit.kind != "code" and len(item.unit.order) > 3]
+    ranked = [item for item in candidates(near, shelves, find(shelves, known)) if item.unit.kind != "code" and len(item.unit.order) > 3]
     if ranked and ranked[0].covered >= 0.6 and ranked[0].own >= 0.3:
         best = ranked[0]
-        shown = " – ".join(_shown(cell) for cell in best.unit.cells if cell) if best.unit.kind == "row" else _shown(best.unit.text)
-        reply.add(f"The closest thing they cover:\n\n> {shown} {reply.cite(best.hit, best.unit.start, best.unit.end)}")
-
+        shown = " – ".join(plain(cell) for cell in best.unit.cells if cell) if best.unit.kind == "row" else _shown(best.unit.text)
+        reply.add_more(f"The closest thing they cover: {shown} {reply.cite(best.hit, best.unit.start, best.unit.end)}")

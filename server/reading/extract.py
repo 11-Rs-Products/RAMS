@@ -164,7 +164,7 @@ def _drop_furniture(root: Tag) -> None:
             tag.name in ("div", "ul", "ol", "li", "section", "span", "table") and _CHROME_NAME.search(names))
         # "[12]" pointing at a footnote, and "Skip to content".
         said = tag.get_text(strip=True) if tag.name in ("sup", "a") else ""
-        marker = (tag.name == "sup" and re.fullmatch(r"\[[^\]]{1,30}\]", said)) or (
+        marker = (tag.name == "sup" and re.fullmatch(r"\[[^\]]{1,30}\]|:\s*[\d\s,–-]{1,20}", said)) or (
             tag.name == "a" and str(attrs.get("href") or "").startswith("#") and re.match(r"skip\b", said, re.I))
         if hidden or marker or (chrome and len(tag.get_text(" ", strip=True)) < total * 0.5):
             tag.decompose()
@@ -210,6 +210,8 @@ class _HtmlWriter:
             self._table(tag)
         elif name == "pre":
             self._add("```\n" + tag.get_text().strip("\n") + "\n```")
+        elif name == "figcaption" and not (tag.parent and tag.parent.find("table")):
+            return  # what a picture shows says nothing without the picture
         elif name == "blockquote":
             inner = _HtmlWriter(self.base_url)
             inner.walk(tag)
@@ -335,6 +337,10 @@ class _HtmlWriter:
             alt = "" if icon else (tag.get("alt") or "").strip()
             return f"[Image: {alt}]" if len(alt) > 12 else ""
         inner = re.sub(r"[ \t\r\f\v\xa0]+", " ", self._inline_all(tag.children))
+        if tag.name == "sup" and re.fullmatch(r"\s*[-−–]?\d{1,3}\s*", inner):
+            before = tag.previous_sibling
+            if isinstance(before, NavigableString) and re.search(r"\d\s*$", before):
+                return f"^{inner.strip()}"  # 10¹² must not become 1012
         if tag.name == "a" and tag.get("href"):
             from server.reading.urls import parse
             address, label = parse(tag["href"], self.base_url or None), _one_line(inner)
@@ -531,6 +537,7 @@ def _pdf(body: bytes) -> Extracted:
     with _pdfium:
         raw, labels, meta_title, printed_title = _pdf_text(body, page_links)
 
+    raw = _whole_words(raw)
     repeated = _running_lines(raw)
     text, pages, links = "", [], []
     for index, lines in enumerate(raw):
@@ -555,6 +562,19 @@ def _pdf(body: bytes) -> Extracted:
     if len(re.sub(r"\W", "", text)) < 20 * max(1, min(len(raw), 5)):
         raise ScannedPdf(found, len(raw))
     return found
+
+
+def _whole_words(raw: list[list[str]]) -> list[list[str]]:
+    """Puts back together the words a PDF splits at the end of a line, which pdfium marks with a control character."""
+    known = " ".join(line for page in raw for line in page).lower()
+
+    def join(match: re.Match) -> str:
+        left, right = match.groups()
+        # "proof-of-work" is written with its hyphen elsewhere; "exam-ple" isn't.
+        return f"{left}-{right}" if f"{left}-{right}".lower() in known else left + right
+
+    split, mark = re.compile(r"([\w-]+)[\x02\ufffe]([\w-]+)"), re.compile(r"[\x02\ufffe]")
+    return [[mark.sub("", split.sub(join, line)) for line in page] for page in raw]
 
 
 def _pdf_text(body: bytes, page_links: dict) -> tuple[list[list[str]], list[list[Link]], str, str]:

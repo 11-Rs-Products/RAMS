@@ -51,7 +51,7 @@ def split(text: str, pages: list[tuple[int, int]] | None = None) -> list[Passage
             passages.append(Passage(heading, "", text[start:end], start, end, page_at(start)))
         start = end = -1
 
-    for block in blocks(text):
+    for block in blocks(text, marks_headings(text)):
         size = block.end - block.start
         if block.kind == "heading":
             if start >= 0 and end - start >= SMALL:
@@ -85,8 +85,17 @@ def _only_headings(text: str) -> bool:
     return all(not line.strip() or line.startswith("#") for line in text.split("\n"))
 
 
-def blocks(text: str):
-    """Yields headings, tables, code and paragraphs (a list is one paragraph) with their offsets."""
+def marks_headings(text: str) -> bool:
+    return len(re.findall(r"^#{1,6} \S", text, re.M)) >= 4
+
+
+def blocks(text: str, marked: bool = False):
+    """Yields headings, tables, code and paragraphs (a list is one paragraph) with their offsets.
+
+    `marked` means the document marks its own headings, so short lines needn't be guessed to be some."""
+    if marked:
+        yield from _marked_blocks(text)
+        return
     waiting = None  # a short line that may turn out to be the heading of what follows
     for block in _marked_blocks(text):
         if waiting:
